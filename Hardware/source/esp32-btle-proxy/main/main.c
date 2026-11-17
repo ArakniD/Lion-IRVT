@@ -255,13 +255,14 @@ void app_main(void)
          */
         .refresh_ms = 25,
         /*
-         * 10%: these are indicators in an operator's eyeline, and the 5V rail
-         * has little to spare. Full brightness on eight WS2812Bs is about
-         * 480 mA if every pixel went white at once; 26/255 is about 50 mA.
-         * This is also the driver's hard ceiling (LED_STRIP_MAX_BRIGHTNESS),
-         * so raising it here does nothing.
+         * 5%: these are indicators in an operator's eyeline, and the 5V rail
+         * has little to spare - it browned the ESP32 out repeatedly on
+         * 2026-11-17. Full brightness on eight WS2812Bs is about 480 mA if
+         * every pixel went white at once; 13/255 is about 25 mA. This is
+         * also the driver's hard ceiling (LED_STRIP_MAX_BRIGHTNESS), so
+         * raising it here does nothing.
          */
-        .brightness = 26,
+        .brightness = LED_STRIP_MAX_BRIGHTNESS,
     };
     err = led_strip_init(&led_cfg);
     if (err != ESP_OK) {

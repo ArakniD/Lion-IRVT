@@ -81,6 +81,14 @@ static volatile bool      s_have_sta;
 /* Clients on the SoftAP, refreshed from the driver on every join and leave. */
 static volatile int       s_ap_clients;
 
+/*
+ * WiFi is switched off while a Bluetooth client is connected - see
+ * radio_policy_cb(). s_radio_off says it is off for that reason, so the
+ * reconnect paths leave it alone until the client goes.
+ */
+static volatile bool      s_radio_off;
+static esp_timer_handle_t s_policy_timer;
+
 bool wifi_mgr_connected(void)
 {
     return s_connected;
@@ -176,7 +184,7 @@ static void event_handler(void *arg, esp_event_base_t base,
     (void)arg;
 
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        if (s_have_sta) {
+        if (s_have_sta && !s_radio_off) {
             esp_wifi_connect();
         }
         return;
@@ -187,8 +195,9 @@ static void event_handler(void *arg, esp_event_base_t base,
             (const wifi_event_sta_disconnected_t *)data;
         s_connected = false;
         ble_svc_set_wifi_connected(false);
-        if (s_reconfiguring || !s_have_sta) {
-            return;     /* a credential change reconnects itself */
+        if (s_reconfiguring || !s_have_sta || s_radio_off) {
+            return;     /* a credential change reconnects itself; a
+                         * Bluetooth-off radio stays off */
         }
         if (s_retries < MAX_JOIN_RETRIES) {
             s_retries++;
@@ -403,8 +412,58 @@ esp_err_t wifi_forget_credentials(void)
 static void retry_timer_cb(void *arg)
 {
     (void)arg;
-    if (!s_connected && !s_reconfiguring && s_have_sta) {
+    if (!s_connected && !s_reconfiguring && s_have_sta && !s_radio_off) {
         esp_wifi_connect();
+    }
+}
+
+/*
+ * WIFI OFF WHILE BLUETOOTH IS CONNECTED, to save power.
+ *
+ * The tester browned out over and over on 2026-11-17 (reset reason BROWNOUT,
+ * every ~35 s for hours) and the 5V rail has little to spare. The radio is
+ * the largest load the ESP32 itself can shed: WiFi transmit peaks are several
+ * hundred mA, and the SoftAP beacons every 100 ms whether anyone is listening
+ * or not. A Bluetooth client - Home Assistant or the phone app - already has
+ * the whole register map and every command, so the HTTP API is not needed
+ * while one is connected.
+ *
+ * Polled at 1 Hz rather than called from the BLE stack: ble_svc cannot
+ * depend on web_api (the dependency runs the other way), and stopping WiFi
+ * from inside a NimBLE GAP callback would block the host task on the shared
+ * radio. A second's lag either way is of no consequence.
+ *
+ * On disconnect WiFi comes straight back in the same mode it was started in,
+ * the SoftAP and any saved station network included, so a tester whose
+ * Bluetooth client has gone is reachable over WiFi again within seconds.
+ */
+static void radio_policy_cb(void *arg)
+{
+    (void)arg;
+    const bool ble = ble_svc_is_connected();
+
+    if (ble && !s_radio_off) {
+        if (s_reconfiguring) {
+            return;     /* never pull the radio mid credential change */
+        }
+        s_radio_off = true;
+        esp_timer_stop(s_retry_timer);
+        if (esp_wifi_stop() == ESP_OK) {
+            s_connected = false;
+            s_ap_active = false;
+            s_ap_clients = 0;
+            ble_svc_set_wifi_connected(false);
+            ESP_LOGI(TAG, "Bluetooth client connected: WiFi off to save power");
+        } else {
+            s_radio_off = false;
+        }
+    } else if (!ble && s_radio_off) {
+        if (esp_wifi_start() == ESP_OK) {
+            s_radio_off = false;
+            s_ap_active = true;
+            s_retries   = 0;
+            ESP_LOGI(TAG, "Bluetooth client gone: WiFi back on");
+        }
     }
 }
 
@@ -500,6 +559,14 @@ esp_err_t wifi_mgr_start(const char *ap_ssid, const char *ap_password)
     esp_netif_ip_info_t ap_ip;
     if (esp_netif_get_ip_info(s_ap_netif, &ap_ip) == ESP_OK) {
         ESP_LOGI(TAG, "AP '%s' at " IPSTR, ap_cfg.ap.ssid, IP2STR(&ap_ip.ip));
+    }
+
+    const esp_timer_create_args_t policy_args = {
+        .callback = radio_policy_cb,
+        .name     = "wifi_ble_policy",
+    };
+    if (esp_timer_create(&policy_args, &s_policy_timer) == ESP_OK) {
+        esp_timer_start_periodic(s_policy_timer, 1000000LL);
     }
     return ESP_OK;
 }

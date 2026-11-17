@@ -236,8 +236,9 @@ at the strip end and a 100 to 470 uF capacitor across the strip supply.
 full white, so the strip would draw about 480 mA if every pixel went white at
 full brightness. The firmware limits that two ways:
 
-- It runs the strip at **10% brightness** (26 of 255), roughly 50 mA worst
-  case. These are indicators, not lighting.
+- It runs the strip at **5% brightness** (13 of 255), roughly 25 mA worst
+  case. These are indicators, not lighting. It was 10% (26 of 255) until
+  2026-11-17, when the ESP32 kept browning out on the 5V rail.
 - That is also the driver's **hard ceiling** (`LED_STRIP_MAX_BRIGHTNESS` in
   `led_strip.h`). It is in the driver, not the caller, so no setting can exceed
   it: a larger value is clamped and logged.

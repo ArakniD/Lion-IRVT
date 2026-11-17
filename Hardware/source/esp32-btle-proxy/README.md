@@ -578,6 +578,14 @@ SoftAP stays up either way, so a tester whose site network changed is still
 reachable. The AP is open by default — a WPA2 key baked into shipped firmware
 is not a security boundary; the bench network is.
 
+**WiFi is switched off while a Bluetooth client is connected**, to save power.
+Home Assistant or the phone app already has every register and command over
+Bluetooth, so the HTTP API is not needed meanwhile. The proxy checks once a
+second; when the client disconnects, WiFi comes back on as it was started -
+the SoftAP and any saved network included. Added 2026-11-17 after the ESP32
+browned out every ~35 s on a marginal 5V rail. To reach the setup page or
+update over WiFi, disconnect the Bluetooth client first.
+
 ### Joining a network from the setup page
 
 Join the `BTS-Tester` access point and browse to `http://192.168.4.1/`. The

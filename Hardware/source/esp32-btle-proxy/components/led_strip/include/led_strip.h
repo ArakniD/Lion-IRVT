@@ -105,18 +105,20 @@ extern "C" {
 #define LED_STRIP_COUNT     8
 
 /*
- * Hard brightness ceiling, 26/255 (10%).
+ * Hard brightness ceiling, 13/255 (5%).
  *
  * These are indicators, not lighting. A WS2812B draws about 20 mA per colour
  * channel, so about 60 mA at full white and about 480 mA for all eight;
- * capping the scale at 10% holds the whole strip to roughly 50 mA even if
+ * capping the scale at 5% holds the whole strip to roughly 25 mA even if
  * every pixel went white at once. That matters on this board: an OTA update
- * browned the ESP32 out on the backup cell, so the 5V rail has little to
- * spare. The cap is in the driver, not the caller, so no configuration can
- * exceed it: led_strip_init() clamps `brightness` to this and says so in the
- * log.
+ * browned the ESP32 out on the backup cell, and on 2026-11-17 it browned out
+ * every ~35 s for hours, so the 5V rail has little to spare. Halved from
+ * 26/255 (10%) then, together with switching WiFi off while a Bluetooth
+ * client is connected. The cap is in the driver, not the caller, so no
+ * configuration can exceed it: led_strip_init() clamps `brightness` to this
+ * and says so in the log.
  */
-#define LED_STRIP_MAX_BRIGHTNESS    26
+#define LED_STRIP_MAX_BRIGHTNESS    13
 
 typedef struct {
     int      data_gpio;     /* WS2812B DIN */
