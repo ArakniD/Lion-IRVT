@@ -1170,10 +1170,10 @@ static void open_settings(int slot)
         memset(&s_ui.edit_cfg, 0, sizeof(s_ui.edit_cfg));
         s_ui.edit_cfg.chemistry    = CELL_CHEM_NMC;
         s_ui.edit_cfg.capacity_mah = 3000.0f;
-        s_ui.edit_cfg.shipping_pct = 60.0f;
+        s_ui.edit_cfg.shipping_pct = SHIPPING_PCT_DEFAULT;
     }
     if (s_ui.edit_cfg.shipping_pct <= 0.0f) {
-        s_ui.edit_cfg.shipping_pct = 60.0f;
+        s_ui.edit_cfg.shipping_pct = SHIPPING_PCT_DEFAULT;
     }
     s_ui.view   = VIEW_SETTINGS;
     s_ui.cursor = 0;

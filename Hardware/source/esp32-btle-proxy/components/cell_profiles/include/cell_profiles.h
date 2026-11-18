@@ -76,7 +76,7 @@ typedef struct {
     float nominal_v;
     float charge_v_max;         /* CV target / absolute ceiling      */
     float discharge_v_min;      /* cutoff, the cell is empty here    */
-    float storage_v;            /* ~60% SoC resting voltage          */
+    float storage_v;            /* ~30% SoC resting voltage          */
     float default_charge_c;     /* C rate for charge                 */
     float default_discharge_c;  /* C rate for capacity discharge     */
     float charge_term_c;        /* CV taper cutoff, as a C rate      */

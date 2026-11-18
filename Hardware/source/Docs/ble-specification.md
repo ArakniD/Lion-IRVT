@@ -285,7 +285,7 @@ assume the write went where slot-select points.
 | 4 | 4 | `float32` | `capacity_mah` | 0 → the model's default |
 | 8 | 4 | `float32` | `charge_c` | C-rate. 0 → the chemistry's default |
 | 12 | 4 | `float32` | `discharge_c` | C-rate. 0 → the chemistry's default |
-| 16 | 4 | `float32` | `shipping_pct` | Storage state of charge, percent. `<= 0` on write → 60.0 |
+| 16 | 4 | `float32` | `shipping_pct` | Storage state of charge, percent. `<= 0` on write → 30.0 |
 | 20 | 4 | `uint32` | `max_duration_minutes` | Test timeout. 0 → no limit |
 | 24 | 24 | `char[24]` | `model_name` | Not guaranteed NUL-terminated |
 | 48 | 32 | `char[32]` | `serial` | Not guaranteed NUL-terminated |

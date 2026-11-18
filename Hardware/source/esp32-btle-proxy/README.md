@@ -269,6 +269,7 @@ IDLE
  ├─ DISCHARGE_REST  5 min settle, then record the true rested end voltage
  ├─ RECHARGE        only when auto_recharge_to_shipping is set: put back
  │                  shipping_pct of the mAh just removed, by coulomb count
+ │                  (default 30%, the safe shipping and storage level)
  └─ COMPLETE
 ```
 

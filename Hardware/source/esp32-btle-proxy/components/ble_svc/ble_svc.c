@@ -389,7 +389,8 @@ static int handle_slot_config_write(struct os_mbuf *om)
     cfg.charge_c                  = w.charge_c;
     cfg.discharge_c               = w.discharge_c;
     cfg.auto_recharge_to_shipping = w.auto_recharge != 0;
-    cfg.shipping_pct              = (w.shipping_pct > 0.0f) ? w.shipping_pct : 60.0f;
+    cfg.shipping_pct              = (w.shipping_pct > 0.0f) ? w.shipping_pct
+                                                            : SHIPPING_PCT_DEFAULT;
     cfg.max_duration_minutes      = w.max_duration_minutes;
 
     /* The client's strings are not guaranteed NUL-terminated. */

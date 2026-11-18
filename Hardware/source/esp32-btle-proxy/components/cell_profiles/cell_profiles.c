@@ -47,11 +47,13 @@ static const char *NVS_NAMESPACE = "cellchem";
  * The other chemistries keep their rates: the 3C figure is an NMC high-drain
  * standard and is not safe to assume for LCO or LFP cells generally.
  *
- * storage_v is the resting voltage at roughly 60% state of charge, which is
- * the shipping state the "recharge to shipping capacity" step targets. It is
- * only used as a sanity bound - the actual target is a coulomb count, not a
- * voltage, because resting voltage is a poor SoC proxy for LFP in
- * particular (its plateau is famously flat).
+ * storage_v is the resting voltage at roughly 30% state of charge, which is
+ * the shipping state the "recharge to shipping capacity" step targets
+ * (SHIPPING_PCT_DEFAULT). It is reported, not acted on - the actual target is
+ * a coulomb count, not a voltage, because resting voltage is a poor SoC proxy
+ * for LFP in particular (its plateau is famously flat). The figures are
+ * typical open-circuit voltages at 30% SoC; until 2026-11-19 they were taken
+ * at 60%, the old shipping default.
  */
 static const cell_chemistry_profile_t k_chemistry[CELL_CHEM_COUNT] = {
     [CELL_CHEM_LCO] = {
@@ -59,7 +61,7 @@ static const cell_chemistry_profile_t k_chemistry[CELL_CHEM_COUNT] = {
         .nominal_v = 3.70f,
         .charge_v_max = 4.20f,
         .discharge_v_min = 3.00f,
-        .storage_v = 3.80f,
+        .storage_v = 3.70f,
         .default_charge_c = 0.5f,
         .default_discharge_c = 0.5f,
         .charge_term_c = 0.10f,
@@ -78,7 +80,7 @@ static const cell_chemistry_profile_t k_chemistry[CELL_CHEM_COUNT] = {
         .nominal_v = 2.40f,
         .charge_v_max = 2.80f,
         .discharge_v_min = 1.50f,
-        .storage_v = 2.30f,
+        .storage_v = 2.25f,
         .default_charge_c = 1.0f,
         .default_discharge_c = 1.0f,
         .charge_term_c = 0.10f,
@@ -92,7 +94,7 @@ static const cell_chemistry_profile_t k_chemistry[CELL_CHEM_COUNT] = {
         .nominal_v = 3.20f,
         .charge_v_max = 3.65f,
         .discharge_v_min = 2.50f,
-        .storage_v = 3.30f,
+        .storage_v = 3.25f,
         .default_charge_c = 0.5f,
         .default_discharge_c = 0.5f,
         .charge_term_c = 0.10f,
@@ -106,7 +108,7 @@ static const cell_chemistry_profile_t k_chemistry[CELL_CHEM_COUNT] = {
         .nominal_v = 3.60f,
         .charge_v_max = 4.20f,
         .discharge_v_min = 2.50f,
-        .storage_v = 3.75f,
+        .storage_v = 3.60f,
         .default_charge_c = 1.0f,
         .default_discharge_c = 3.0f,
         .charge_term_c = 0.10f,
@@ -140,7 +142,7 @@ static const cell_chemistry_profile_t k_chemistry[CELL_CHEM_COUNT] = {
         .nominal_v = 3.60f,
         .charge_v_max = 4.20f,
         .discharge_v_min = 2.50f,
-        .storage_v = 3.75f,
+        .storage_v = 3.55f,
         .default_charge_c = 0.5f,
         .default_discharge_c = 1.0f,
         .charge_term_c = 0.10f,

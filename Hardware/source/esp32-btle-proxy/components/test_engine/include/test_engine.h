@@ -128,6 +128,15 @@ typedef enum {
     SLOT_FAULT_COUNT,
 } slot_fault_t;
 
+/*
+ * Default shipping state of charge, percent of the capacity the test just
+ * measured. 30%: the safe state for shipping lithium-ion cells (IATA caps
+ * air-freight cells at 30% SoC) and a good long-term storage level. It was
+ * 60% until 2026-11-19, which was a mistake in the original research.
+ * Every interface - panel, BLE, HTTP - falls back to this one figure.
+ */
+#define SHIPPING_PCT_DEFAULT    30.0f
+
 /* Caller-supplied configuration for one slot. */
 typedef struct {
     cell_chemistry_t chemistry;
@@ -137,7 +146,7 @@ typedef struct {
     float            charge_c;                 /* 0 => chemistry default */
     float            discharge_c;              /* 0 => chemistry default */
     bool             auto_recharge_to_shipping;
-    float            shipping_pct;             /* default 60 */
+    float            shipping_pct;             /* default SHIPPING_PCT_DEFAULT, 30 */
     uint32_t         max_duration_minutes;     /* 0 => built-in default */
 
     /*

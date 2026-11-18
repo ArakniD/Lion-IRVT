@@ -731,7 +731,8 @@ static void tick_discharge_rest(uint8_t slot, const bts_channel_state_t *ch,
          * actually removed, not of the datasheet capacity, so an aged cell
          * still lands at the right state of charge.
          */
-        const float pct = (c->config.shipping_pct > 0.0f) ? c->config.shipping_pct : 60.0f;
+        const float pct = (c->config.shipping_pct > 0.0f) ? c->config.shipping_pct
+                                                          : SHIPPING_PCT_DEFAULT;
         c->recharge_target_mah = c->result.discharge_mah * pct / 100.0f;
         ESP_LOGI(TAG, "slot %u: recharging to %.0f%% shipping = %.0f mAh",
                  slot, pct, c->recharge_target_mah);

@@ -529,7 +529,7 @@ static esp_err_t h_slot_config(httpd_req_t *req)
         cfg.auto_recharge_to_shipping = flag;
     }
     if (cfg.shipping_pct <= 0.0f) {
-        cfg.shipping_pct = 60.0f;
+        cfg.shipping_pct = SHIPPING_PCT_DEFAULT;
     }
 
     const esp_err_t err = test_engine_configure((uint8_t)slot, &cfg);

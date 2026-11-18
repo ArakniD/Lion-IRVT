@@ -303,7 +303,7 @@ nothing else — it does not reset the chemistry (`web_api.c:405-412`).
 | `capacity_mah` | number | 0 → the model's default |
 | `charge_c` | number | C-rate; 0 → the chemistry's default |
 | `discharge_c` | number | C-rate; 0 → the chemistry's default |
-| `shipping_pct` | number | Must be `> 0` and `<= 100`, else 400. `<= 0` after merge → 60.0 |
+| `shipping_pct` | number | Must be `> 0` and `<= 100`, else 400. `<= 0` after merge → 30.0 |
 | `max_duration_minutes` | number | Cast to `uint32`. 0 → no limit |
 | `auto_recharge_to_shipping` | bool | |
 
@@ -457,7 +457,7 @@ parameters. Status: `200`.
 {
   "chemistries": [
     {"name":"NMC","nominal_v":3.70,"charge_v_max":4.200,
-     "discharge_v_min":2.500,"storage_v":3.700,"default_charge_c":1.00,
+     "discharge_v_min":2.500,"storage_v":3.600,"default_charge_c":1.00,
      "default_discharge_c":3.00,"charge_term_c":0.100,"temp_min_c":0.0,
      "temp_max_c":45.0,"rest_tolerance_pct":1.0,"rest_minutes":30}
   ],
