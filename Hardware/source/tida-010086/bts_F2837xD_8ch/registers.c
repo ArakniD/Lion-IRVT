@@ -229,7 +229,8 @@ const RegisterConfig regConfig[TOTAL_REGISTERS] = {
     {eDCL_CV_P1, REG_ACCESS_RW, 4},
     {eDCL_CV_B0, REG_ACCESS_RW, 4}, {eDCL_CV_B1, REG_ACCESS_RW, 4},
     {eDCL_CV_B2, REG_ACCESS_RW, 4}, {eDCL_CV_A1, REG_ACCESS_RW, 4},
-    {eDCL_CV_A2, REG_ACCESS_RW, 4}
+    {eDCL_CV_A2, REG_ACCESS_RW, 4},
+    {eResetCause, REG_ACCESS_RO, 4}, {eResetCount, REG_ACCESS_RO, 4}
 };
 
 const UARTRegisterConfig uartRegConfig[TOTAL_REGISTERS] = {
@@ -522,5 +523,7 @@ const UARTRegisterConfig uartRegConfig[TOTAL_REGISTERS] = {
     {eDCL_CV_B1, "CVB1", "DCL_CV_B1", REG_ACCESS_RW},
     {eDCL_CV_B2, "CVB2", "DCL_CV_B2", REG_ACCESS_RW},
     {eDCL_CV_A1, "CVA1", "DCL_CV_A1", REG_ACCESS_RW},
-    {eDCL_CV_A2, "CVA2", "DCL_CV_A2", REG_ACCESS_RW}
+    {eDCL_CV_A2, "CVA2", "DCL_CV_A2", REG_ACCESS_RW},
+    {eResetCause, "RSTC", "ResetCause", REG_ACCESS_RO},
+    {eResetCount, "RSTN", "ResetCount", REG_ACCESS_RO}
 };

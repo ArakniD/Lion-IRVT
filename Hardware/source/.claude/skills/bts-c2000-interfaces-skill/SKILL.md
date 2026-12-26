@@ -42,7 +42,7 @@ Ten facts that invalidate the obvious guess. Each is confirmed in source.
 0. **The register map is v2.1, and every v1 address is wrong.** Four regions
    — runtime (base 0, stride 48 B, RO), settings (base 384, stride 72 B),
    unit (960–1064) and slot tuning (1068–1116) — replacing v1's nine
-   scattered blocks. **280 registers, top address 1116.** A slot's live data
+   scattered blocks. **282 registers, top address 1124.** A slot's live data
    is now one contiguous 12-register burst, which took the ESP32 poll cycle
    from 33 transactions to 9. There is no compatibility window: the C2000 and
    any host flash together. Complete map: `Docs/api-specification.md` §2.8.
@@ -366,8 +366,21 @@ never write a slot's control state — it bumps `supervision.wdPauseSeq` and
 `serviceHostWatchdog()` on CPU1 acts on it.
 
 > **Not a substitute for the trip system.** Seconds, not switching cycles.
-> Hardware trips are off and `BTS_tripEpwm()` is still the only fast
-> protection.
+> Fast protection is `BTS_tripEpwm()` at 9 A and the comparators at 9.75 A.
+
+### The C2000 watching itself
+
+A C2000 fault stops every slot at once and restarts the unit; the slots come
+back `PAUSED` + `RESTORED`. CPU1's hardware watchdog (52 ms) is fed only from
+`serviceWatchdog()` in A1, which also checks that both control loops run on new
+frames and that each ADS131M08's STATUS top byte is 0. `serviceCpu2Heartbeat()`
+watches CPU2. All faults end in `BTS_HAL_failSafe()`. The cause is in
+`eResetCause` (1120). Design: `Docs/supervision-and-state-design.md` §4.5.
+
+- **Never block in a CPU1 background task for more than a few ms**, and never
+  feed the watchdog from anywhere else to get round it.
+- Halting CPU2 alone in the debugger restarts the unit after a second. Set
+  `BTS_wdInhibit = 1` on CPU1 first.
 
 ### F-RAM slot state persistence
 
@@ -702,7 +715,7 @@ time rather than the BTS's fixed 150 ms step.
 
 - **Never insert a register mid-map.** Hosts hard-code byte addresses; every
   addition goes into the spare space its region already carries, or above the
-  current top (1116) — but **there is no spare register left in any region**
+  current top (1124) — but **there is no spare register left in any region**
   since the 2026-09-22 compression, so a per-slot field now means a stride
   change. Adding one means updating, together: the enum, the
   `NUM_*` count, `TOTAL_REGISTERS`, `regConfig[]`, `uartRegConfig[]` (both are

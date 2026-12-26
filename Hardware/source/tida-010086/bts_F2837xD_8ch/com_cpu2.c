@@ -3644,6 +3644,8 @@ static void mirrorCpu1Status(void)
     uint32_t slotMode;
     uint32_t slotEnable;
     uint32_t groupSize;
+    uint32_t resetCause;
+    uint32_t resetCount;
     uint16_t ch;
     uint16_t i;
     uint16_t attempts;
@@ -3715,6 +3717,8 @@ static void mirrorCpu1Status(void)
         slotMode    = cpu1Status.slotMode;
         slotEnable  = cpu1Status.slotEnable;
         groupSize   = cpu1Status.groupSize;
+        resetCause  = cpu1Status.resetCause;
+        resetCount  = cpu1Status.resetCount;
 
         if (cpu1Status.seq == seqBefore) {
             break;      // unchanged across the copy: consistent
@@ -3832,6 +3836,8 @@ static void mirrorCpu1Status(void)
         registers[BTS_REG_IDX(eSlotMode)]   = (float32_t)slotMode;
         registers[BTS_REG_IDX(eSlotEnable)] = (float32_t)slotEnable;
         registers[BTS_REG_IDX(eGroupSize)]  = (float32_t)groupSize;
+        registers[BTS_REG_IDX(eResetCause)] = (float32_t)resetCause;
+        registers[BTS_REG_IDX(eResetCount)] = (float32_t)resetCount;
     }
 }
 
@@ -5002,8 +5008,13 @@ __interrupt void uartRxISR(void)
  * enabled once that initial register file is in place, so a host write can
  * never race the boot-time load.
  */
+volatile uint16_t BTS_dbgInject;
+volatile uint16_t BTS_dbgInjectIn;
+
 void main(void)
 {
+    uint32_t beatTickSeen;
+
     Device_init();
     Device_initGPIO();
     Interrupt_initModule();
@@ -5103,7 +5114,38 @@ void main(void)
     //
     initADS1119();
 
+    BTS_dbgInject   = 0U;
+    BTS_dbgInjectIn = 0U;
+    beatTickSeen    = adsTick;
+
     while (1) {
+        //
+        // CPU1's proof that this core is alive: one beat per 8 Hz timer tick,
+        // given from this loop, so it stops if either of them does. CPU1 then
+        // stops every slot and restarts the unit - see serviceCpu2Heartbeat().
+        //
+        if (adsTick != beatTickSeen) {
+            beatTickSeen = adsTick;
+            supervision.heartbeat++;
+
+            //
+            // Bench test: 1 stops this loop, 2 the whole core, after
+            // BTS_dbgInjectIn ticks. Set from the debugger only.
+            //
+            if (BTS_dbgInject != 0U) {
+                if (BTS_dbgInjectIn != 0U) {
+                    BTS_dbgInjectIn--;
+                } else {
+                    if (BTS_dbgInject == 2U) {
+                        DINT;
+                    }
+                    for (;;) {
+                        ;
+                    }
+                }
+            }
+        }
+
         //
         // Background work. Both perform at most one short, non-blocking
         // step per pass, so the console, the I2CA slave and CAN stay

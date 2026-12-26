@@ -184,6 +184,14 @@ static void at_report_sysinfo(void)
     snprintf(line, sizeof(line), "+SYSINFO=heap_min:%u",
              (unsigned)esp_get_minimum_free_heap_size());
     at_respond(line);
+
+    /* The C2000's side of the same question. Static: over 1 KB. */
+    static bts_snapshot_t snap;
+    bts_link_get_snapshot(&snap);
+    snprintf(line, sizeof(line), "+SYSINFO=unit_reset:%s,fault_restarts:%u",
+             bts_reset_cause_name(snap.unit.reset_cause),
+             (unsigned)snap.unit.reset_count);
+    at_respond(line);
 }
 
 /*

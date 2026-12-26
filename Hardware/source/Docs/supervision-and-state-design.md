@@ -55,12 +55,13 @@ not shift everything again.
 | **Settings** (RW) | 384 | 72 B (18 regs) | 18 | 384 – 959 |
 | **Unit** | 960 | — | 27 total | 960 – 1064 |
 | **Slot tuning** (RW) | 1068 | — | 13 total | 1068 – 1116 |
+| **Reset report** (RO) | 1120 | — | 2 total | 1120 – 1124 |
 
 Verified arithmetic: runtime ch7 ends at 383, immediately before the settings
 base; settings ch7 ends at 959, immediately before the unit base; the unit
 block ends at 1064, immediately before the tuning base.
 
-**Total 280 registers**, top address 1116 — the tuning block of §1.6 is part
+**Total 282 registers**, top address 1124 — the tuning block of §1.6 is part
 of the map, not an appendix to it.
 
 > **Revised 2026-09-22.** This document originally specified a 24-register
@@ -1099,9 +1100,55 @@ rule stands. It sets a flag; CPU1 acts on it.
 ### 4.4 Not a substitute for the trip system
 
 The watchdog is a supervision timeout measured in seconds. It is not, and must
-not be described as, over-current protection. Say so in the documentation:
-hardware over-current trips are currently disabled and the software check in
-`BTS_tripEpwm()` remains the only fast protection.
+not be described as, over-current protection. That is the software check in
+`BTS_tripEpwm()` at 9 A and the hardware comparators at 9.75 A.
+
+### 4.5 The C2000 watching itself
+
+The host watchdog answers "has the ESP32 gone?", and the answer is to carry on
+for 30 s. A fault on the C2000 is different: it is what regulates and protects
+the cells, so **every slot stops at once and waits for an operator**.
+
+| Fault | Noticed by | Within |
+|---|---|---|
+| CPU1's main loop or whole core stops | CPU1's hardware watchdog, fed only from A1 | 52 ms |
+| Illegal instruction, unhandled interrupt, NMI | the handlers `BTS_HAL_installFaultHandlers()` puts in place of driverlib's endless loops | at once |
+| A control loop stops getting new samples while a slot in its bank drives | `serviceWatchdog()`, every 3 ms | about 9 ms |
+| An ADS131M08 resets itself or loses its set-up while a slot in its bank drives | the same, from its STATUS word: the top byte must read 0 | about 9 ms |
+| CPU2's main loop or timer stops | `serviceCpu2Heartbeat()`; CPU2 beats 8 times a second | about 1 s |
+
+All of them end in `BTS_HAL_failSafe()`: force every ePWM's one-shot trip,
+record the cause, reset the device. A CPU1 watchdog reset restarts both cores
+and floats every pin; the LM5109B gate drivers pull their own inputs down, so
+the stages stay off through the restart. The unit is back on the link in about
+a second, and F-RAM brings the running slots back `PAUSED` + `RESTORED`. The
+ESP32 keeps each slot's place in its test, so a resume carries the test on.
+
+The cause survives because it is kept in `IORESTOREADDR`: the boot ROM clears
+all RAM after a watchdog reset, and only a power-on clears that register.
+
+Limits worth knowing:
+
+- The converter checks apply only while a stage is on, so an idle unit with a
+  dead converter stays up and can say so.
+- CPU2 is watched from its first beat. One that never starts does not restart
+  the unit for ever; with no host, nothing can be running.
+- **After any debugging, the unit does not come back by itself until it has been
+  power-cycled with the debug cable out.** CPU2's boot ROM halts for the
+  debugger, and the chip goes on believing one is attached after the cable is
+  pulled. CPU1 still switches the stages off and restarts; only CPU2, and so
+  the host link, stays down. The board is also powered from the ESP32's USB, so
+  a real power cycle means unplugging that too.
+
+Tested on hardware 2026-12-26 with `BTS_dbgInject`: both kinds of hang on each
+core and an illegal instruction with the unit idle; a CPU1 hang and stopped
+converter interrupts with a slot charging at 1 A; and a CPU2 hang with three
+test sequences charging at 2.6 A. Then without a debugger, after a power cycle
+and with the unit idle: a CPU1 hang, an illegal instruction and a CPU2 stop, one
+after another, each recovered unaided (0.4 s to 1.7 s without the link).
+
+Not tested: a fault at more than 2.6 A, a converter really resetting itself (its
+interrupts were stopped instead), and an NMI.
 
 ---
 

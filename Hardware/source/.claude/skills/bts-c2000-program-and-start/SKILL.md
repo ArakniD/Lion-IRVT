@@ -42,7 +42,7 @@ peripherals and RAM.
 | # | Tool call | Why |
 |---|---|---|
 | 1 | `debugProject bts_F2837xD_8ch` | Connects. It also puts **CPU1's image on CPU2**, so step 4 is not optional |
-| 2 | `pause` core 2, `pause` core 0 | Neither core may run while the other is programmed |
+| 2 | `pause` core 0 **first**, then `pause` core 2 | CPU1 restarts the whole unit when CPU2 stops for a second, so CPU1 must already be halted |
 | 3 | `loadProgram` core 0, `cpu1/bts_F2837xD_8ch_cpu1.out` | |
 | 4 | `loadProgram` core 2, `cpu2/bts_F2837xD_8ch_cpu2.out` | |
 | 5 | `reset` core 0, then `reset` core 2, both `"CPU Reset"` | Both PCs must now be in ROM, `0x3Fxxxx` |
@@ -51,6 +51,15 @@ peripherals and RAM.
 | 8 | wait about 1 s, check core 2 PC is `0x3FE44E` | The ROM's `ESTOP0`: it stops there only when a debugger is attached |
 | 9 | `continue` core 2 **a second time** | CPU2 now idles in ROM, waiting for CPU1 |
 | 10 | `continue` core 0 | CPU1 boots from flash, sets everything up and starts CPU2 |
+
+**Or run `scripts/flash.js`**, which does all ten steps and prints the checks
+below. It uses CCS's scripting engine, so it works when the IDE's debug tools
+do not:
+
+```
+cd C:/ti/ccs2101/ccs/scripting
+../ccs_base/cloudagent/node.exe launcher.mjs <repo>/.claude/skills/bts-c2000-program-and-start/scripts/flash.js
+```
 
 ## Prove it worked. Do not skip this.
 
@@ -65,6 +74,23 @@ Wait 5 s, then check all four:
 
 Then read a register through the ESP32, for example `AT+InputVoltage?` on COM6.
 "Running" from `getTargetState` proves nothing: a dead start also says Running.
+
+## The watchdog and the probe
+
+CPU1 restarts the unit when either core stops (since v0.5.0). While debugging:
+
+- Halting CPU1 is safe: its watchdog stops counting while it is halted.
+- Halting **CPU2 alone** restarts the unit after about 1 s. To step CPU2, first
+  set `BTS_wdInhibit = 1` on core 0. A restart clears it.
+- **After any restart while debugging, CPU2 waits at `0x3FE44E`** and the panel
+  shows "WAITING FOR BTS". Do step 9 once more.
+- **Finish every debug session with a power cycle, debug cable out.** Pulling the
+  cable is not enough: the chip still believes a debugger is attached, and the
+  unit would not come back after a fault. Proven both ways 2026-12-26. The
+  board is also fed from the ESP32's USB, so unplug that as well.
+- **Attaching the debugger resets the unit.** Stop the slots first.
+
+`AT+SYSINFO?` on COM6 says why the unit last started.
 
 ## Never
 
@@ -87,6 +113,7 @@ Then read a register through the ESP32, for example `AT+InputVoltage?` on COM6.
 | CPU2 PC stuck at `0x3FE44E` | Halted at the ROM's `ESTOP0` | `continue` core 2 once more |
 | CPU1 fine, CPU2 idle at `0x3FE44F`, `cpu2BootState` = 2 | Firmware older than 2026-12-26 kept "already booted" across a warm reset | Flash current firmware |
 | Both "Running", nothing works | Wrong order was used | Steps 5 to 10. No need to reprogram |
+| Unit restarts again and again | `eResetCause` names the fault. `CPU2_LOST` while debugging is usually CPU2 halted | See above |
 
 ## Why globals need care here
 

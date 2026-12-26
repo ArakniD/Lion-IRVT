@@ -365,6 +365,9 @@ static void emit_unit(json_out_t *j)
     json_kv_f(j, "input_voltage_v", snap.unit.input_voltage_v, 3);
     json_kv_u(j, "trip_status", snap.unit.trip_status);
     json_kv_u(j, "consecutive_errors", snap.unit.consecutive_errors);
+    /* Why the C2000 last started; from CPU1_HANG up it was a fault. */
+    json_kv_str(j, "reset_cause", bts_reset_cause_name(snap.unit.reset_cause));
+    json_kv_u(j, "fault_restarts", snap.unit.reset_count);
     /*
      * The unit publishes its configured host-watchdog timeout but not the
      * remaining count, so a client can show the setting and whether it is

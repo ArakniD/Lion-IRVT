@@ -42,6 +42,9 @@ __interrupt void adcCellVoltageISR(void);
 //
 static void updateInputVoltage(void);
 static void serviceBusFoldback(void);
+static void serviceWatchdog(void);
+static void serviceCpu2Heartbeat(void);
+static void serviceFaultInjection(void);
 static void checkGroupIntegrity(void);
 static void publishStatusToCpu2(void);
 static void serviceTermination(void);
@@ -614,6 +617,148 @@ static void slotReady(uint16_t ch)
 #define BTS_SOFT_STOP_STOP         2U        // end as STOP  (slotStop)
 
 static uint16_t softStopElapsed[NUM_CHANNELS];
+
+//
+// ==================== Fault supervision ====================
+//
+// What makes CPU1 give up and restart the unit through BTS_HAL_failSafe():
+//
+//   this loop stops          the watchdog is fed only from here
+//   a control loop stops     a driving slot's interrupt no longer runs on new
+//   or runs on bad data      frames, or its converter's status word is wrong
+//   CPU2 stops               no heartbeat, so no host link, no host watchdog
+//                            and no F-RAM
+//
+// The converter checks apply only to a bank with a stage switched on. An idle
+// unit with a dead converter stays up, so a host can still see what is wrong.
+//
+static uint16_t senseFaultPasses[2];
+static uint16_t loopRunsSeen[2];
+static uint32_t resetCause;     // BTS_resetCause, latched once in main()
+static uint32_t resetCount;
+static uint32_t cpu2BeatSeen;
+static uint32_t cpu2BeatTick;
+static uint16_t cpu2BeatStarted;
+
+//
+// For the debugger only. BTS_wdInhibit = 1 stops the converter and heartbeat
+// checks, so CPU2 can be halted without CPU1 restarting the unit. BTS_dbgInject
+// raises a fault BTS_dbgInjectIn C1 passes (150 ms each) later, which leaves
+// time to disconnect the probe first - see serviceFaultInjection().
+//
+volatile uint16_t BTS_wdInhibit   = 0U;
+volatile uint16_t BTS_dbgInject   = 0U;
+volatile uint16_t BTS_dbgInjectIn = 0U;
+
+//
+// The last status word that counted as a fault, for the debugger.
+//
+volatile uint16_t BTS_dbgSenseStatus[2];
+
+static uint16_t senseBankFaulty(uint16_t bank)
+{
+    uint16_t runs     = BTS_loopRuns[bank];
+    uint16_t response = (bank == 0U) ? BTS_ADC1.response : BTS_ADC2.response;
+    uint16_t stalled  = (runs == loopRunsSeen[bank]) ? 1U : 0U;
+    uint16_t driving  = 0U;
+    uint16_t ch;
+
+    loopRunsSeen[bank] = runs;
+
+    for (ch = bank * 4U; ch < ((bank * 4U) + 4U); ch++) {
+        if (BTS_userInputs[ch].enable_logic != 0U) {
+            driving = 1U;
+        }
+    }
+
+    if ((driving == 0U) || (BTS_wdInhibit != 0U) ||
+        ((stalled == 0U) && ((response & BTS_ADS_STATUS_MASK) == 0U))) {
+        senseFaultPasses[bank] = 0U;
+        return 0U;
+    }
+
+    BTS_dbgSenseStatus[bank] = response;
+    return (++senseFaultPasses[bank] >= BTS_SENSE_FAULT_PASSES) ? 1U : 0U;
+}
+
+//
+// Called every 3 ms from A1, and the only thing that feeds the watchdog.
+//
+static void serviceWatchdog(void)
+{
+    uint16_t faulty = senseBankFaulty(0U);
+
+    faulty |= senseBankFaulty(1U);
+    if (faulty != 0U) {
+        BTS_HAL_failSafe((uint16_t)eResetSensing);
+    }
+    SysCtl_serviceWatchdog();
+}
+
+//
+// Called from C1. Starts watching at CPU2's first beat, so a CPU2 that never
+// comes up does not restart the unit for ever - with no host, nothing can be
+// running either.
+//
+static void serviceCpu2Heartbeat(void)
+{
+    uint32_t beat = supervision.heartbeat;
+
+    if (beat != cpu2BeatSeen) {
+        cpu2BeatSeen    = beat;
+        cpu2BeatTick    = accTick;
+        cpu2BeatStarted = 1U;
+        return;
+    }
+    if ((cpu2BeatStarted == 0U) || (BTS_wdInhibit != 0U)) {
+        cpu2BeatTick = accTick;
+        return;
+    }
+    if ((accTick - cpu2BeatTick) >= BTS_CPU2_BEAT_TICKS) {
+        BTS_HAL_failSafe((uint16_t)eResetCpu2Lost);
+    }
+}
+
+//
+// Bench test of the above. BTS_dbgInject:
+//
+//   1  this loop stops, interrupts still running
+//   2  the whole core stops
+//   3  illegal instruction
+//   4  the converter interrupts stop
+//
+static void serviceFaultInjection(void)
+{
+    if (BTS_dbgInject == 0U) {
+        return;
+    }
+    if (BTS_dbgInjectIn != 0U) {
+        BTS_dbgInjectIn--;
+        return;
+    }
+    switch (BTS_dbgInject) {
+    case 1U:
+        for (;;) {
+            ;
+        }
+    case 2U:
+        DINT;
+        for (;;) {
+            ;
+        }
+    case 3U:
+        asm(" ITRAP0");
+        break;
+    case 4U:
+        Interrupt_disable(INT_XINT3);
+        Interrupt_disable(INT_XINT5);
+        BTS_dbgInject = 0U;
+        break;
+    default:
+        BTS_dbgInject = 0U;
+        break;
+    }
+}
 
 //
 // ==================== Input-bus foldback ====================
@@ -1616,6 +1761,7 @@ void main(void)
     // are used in the background A, B, C tasks
     //
     BTS_HAL_setupDevice();
+    BTS_HAL_installFaultHandlers();
 
     //
     // Place actuation pins (ePWM signals that control the
@@ -1973,6 +2119,16 @@ void main(void)
         calSlot       = BTS_CAL_SLOT_NONE;
         calStatusBits = 0U;
         tripsArmed    = 0U;
+
+        senseFaultPasses[0] = 0U;
+        senseFaultPasses[1] = 0U;
+        BTS_HAL_latchResetCause(&resetCause, &resetCount);
+        cpu2BeatSeen        = supervision.heartbeat;
+        cpu2BeatTick        = 0UL;
+        cpu2BeatStarted     = 0U;
+        BTS_wdInhibit       = 0U;
+        BTS_dbgInject       = 0U;
+        BTS_dbgInjectIn     = 0U;
     }
 #ifdef _STANDALONE
     resetCpu2BootState();
@@ -2011,6 +2167,10 @@ void main(void)
     // Background loop with periodic branches to state-machine tasks.
     // Frequency of task branching is configured in setupDevice() routine.
     //
+    // The watchdog starts here and not earlier: the set-up above has waits in
+    // it far longer than the timeout.
+    //
+    BTS_HAL_startWatchdog();
     for(;;)
     {
         //
@@ -2242,6 +2402,8 @@ static void publishStatusToCpu2(void)
     cpu1Status.slotMode    = startup_mode;
     cpu1Status.slotEnable  = startup_enable;
     cpu1Status.groupSize   = BTS_MODE_GROUP_SIZE((uint16_t)startup_mode);
+    cpu1Status.resetCause  = resetCause;
+    cpu1Status.resetCount  = resetCount;
     cpu1Status.strapsValid = 1U;
 
     cpu1Status.seq++;
@@ -3273,6 +3435,7 @@ void A1(void)
     serviceSoftStop();
     serviceSoftStart();
     serviceTripStorm();
+    serviceWatchdog();
 
     //
     // Execute task A2 the next time CpuTimer0 decrements to 0
@@ -3478,6 +3641,9 @@ void C1(void)
     // C1 pass with a hard-coded dt. That is now accIntegrateSlot(), called
     // from C2 one slot at a time - see the note there.
     //
+
+    serviceCpu2Heartbeat();
+    serviceFaultInjection();
 
     updateInputVoltage();
     serviceBusFoldback();

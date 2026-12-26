@@ -796,6 +796,41 @@ static void service_stops(const bts_snapshot_t *snap)
     }
 }
 
+const char *bts_reset_cause_name(bts_reset_cause_t cause)
+{
+    static const char *const names[BTS_RESET_CAUSE_COUNT] = {
+        "POWER_ON", "EXTERNAL", "CPU1_HANG", "CPU1_CRASH", "HARDWARE",
+        "SENSING", "CPU2_LOST",
+    };
+    return (cause < BTS_RESET_CAUSE_COUNT) ? names[cause] : "?";
+}
+
+/*
+ * Caller holds the bus. False, keeping the last values, if there is no report
+ * yet: the C2000's comms core answers before its control core has published
+ * anything, and until then the registers read 0 - which would say POWER_ON
+ * straight after a fault. The group size is published with them and is never 0.
+ */
+static bool poll_reset_report(bts_unit_status_t *unit)
+{
+    float r[2];
+    if (unit->group_size == 0 ||
+        bus_read_block(BTS_REG_RESET_CAUSE, r, 2) != ESP_OK ||
+        !(r[0] >= 0.0f && r[0] < (float)BTS_RESET_CAUSE_COUNT) ||
+        !(r[1] >= 0.0f && r[1] <= 255.0f)) {
+        return false;
+    }
+    const bts_reset_cause_t cause = (bts_reset_cause_t)(uint32_t)r[0];
+    const uint32_t          count = (uint32_t)r[1];
+    if (cause >= BTS_RESET_CPU1_HANG && count != unit->reset_count) {
+        ESP_LOGE(TAG, "the unit restarted itself: %s (%lu since power-on)",
+                 bts_reset_cause_name(cause), (unsigned long)count);
+    }
+    unit->reset_cause = cause;
+    unit->reset_count = count;
+    return true;
+}
+
 static void bts_poll_task(void *arg)
 {
     (void)arg;
@@ -907,6 +942,18 @@ unit_done:
             }
             if (answered) {
                 service_stops(&local);
+
+                /* A restart shows as the link dropping, or, when it is quicker
+                 * than a poll, as the group size reading 0. */
+                static bool     report_due = true;
+                static uint32_t report_div;
+                if (!local.unit.online || local.unit.group_size == 0 ||
+                    (++report_div % 16u) == 0u) {
+                    report_due = true;
+                }
+                if (report_due) {
+                    report_due = !poll_reset_report(&local.unit);
+                }
             }
 
             /*

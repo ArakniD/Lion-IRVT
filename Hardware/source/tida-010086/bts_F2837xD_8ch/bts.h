@@ -1206,6 +1206,7 @@ static inline void BTS_ISR_SFRA(void){
 static inline void BTS_runISR_ch1_4(void){
 
     if (BTS_ExAdcRxflag1 == 1) {
+        BTS_loopRuns[0]++;
         BTS_ExAdcSendTxFrame_ch1_4();
 #if (BTS_SFRA_ENABLED == true) && ( BTS_SFRA_ISR_SRC == BTS_SFRA_ISR_SRC_ADC) && ( BTS_SFRA_CHANNEL <= 4)
         BTS_ISR_SFRA();
@@ -1262,6 +1263,9 @@ static inline void BTS_runISR_ch1_4(void){
 #pragma FUNC_ALWAYS_INLINE(BTS_runISR_ch5_8)
 static inline void BTS_runISR_ch5_8(void){
 
+    if (BTS_ExAdcRxflag2 == 1) {
+        BTS_loopRuns[1]++;
+    }
     BTS_ExAdcSendTxFrame_ch5_8();
 
 #if (BTS_SFRA_ENABLED == true) && ( BTS_SFRA_ISR_SRC == BTS_SFRA_ISR_SRC_ADC) && ( BTS_SFRA_CHANNEL >= 5)

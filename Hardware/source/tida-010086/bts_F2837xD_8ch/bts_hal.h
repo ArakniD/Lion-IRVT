@@ -75,6 +75,11 @@ extern volatile uint32_t BTS_sysclkTicks;
 extern volatile uint32_t BTS_sysclkKHz;
 extern volatile uint16_t BTS_ExAdcRxflag1 ;
 extern volatile uint16_t BTS_ExAdcRxflag2 ;
+//
+// Control-loop passes that ran on a NEW frame, per ADS131M08. Counted in
+// BTS_runISR_ch1_4() / _ch5_8(), watched by serviceWatchdog().
+//
+extern volatile uint16_t BTS_loopRuns[2];
 extern uint32_t  MEP_ScaleFactor;
 
 //
@@ -222,6 +227,14 @@ static inline void BTS_HAL_ExAdcRxframe(adc_data *DataStruct, uint32_t base){
     DataStruct->crc=HWREGH(base + SPI_O_RXBUF);
 
 }
+
+//
+// Fault response and reset reporting - see the notes in bts_hal.c.
+//
+void BTS_HAL_failSafe(uint16_t cause);
+void BTS_HAL_installFaultHandlers(void);
+void BTS_HAL_latchResetCause(uint32_t *cause, uint32_t *count);
+void BTS_HAL_startWatchdog(void);
 
 static inline void BTS_ExAdcSendTxFrame_ch1_4(void){
     if(BTS_ExAdcRxflag1==1)// data is available in the FIFO to read

@@ -659,8 +659,8 @@ Both keys are required.
 | `502` | The I2C write failed; the message is the `esp_err_t` name |
 
 Range is `0` to `(BTS_TOTAL_REGISTERS - 1) * 4` inclusive. The ESP32's
-`BTS_TOTAL_REGISTERS` is **280**, giving a ceiling of **1116** — the top of
-the slot tuning block, which is the unit's own top address. The whole map is
+`BTS_TOTAL_REGISTERS` is **282**, giving a ceiling of **1124** — the top of
+the reset report, which is the unit's own top address. The whole map is
 reachable through this endpoint, including the tuning registers above the unit
 block; the one-register shortfall described in earlier revisions of §2.11 is
 fixed.
@@ -997,7 +997,7 @@ bus.
 | **Register size** | 4 bytes, always |
 | **Register count** | 280 (`TOTAL_REGISTERS`) |
 | **Map version** | **v2.1** — see the warning below |
-| **Address space** | Byte addresses 0 to 1116 inclusive, always a multiple of 4 |
+| **Address space** | Byte addresses 0 to 1124 inclusive, always a multiple of 4 |
 | **Index** | `index = address / 4` |
 | **Payload byte order** | **Big-endian** |
 
@@ -1143,8 +1143,8 @@ if (((currentRegAddr + 4U) / 4U) < TOTAL_REGISTERS) {
 }
 ```
 
-At the top of the map (address 1116) the pointer stops advancing, and a read
-that continues past it **repeats register 1116** indefinitely. Unbounded it
+At the top of the map (address 1124) the pointer stops advancing, and a read
+that continues past it **repeats register 1124** indefinitely. Unbounded it
 would walk off the end and stay there — and since the address persists across
 transactions, every later read would return out of range
 (`com_cpu2.c:2570-2577`).
@@ -1454,7 +1454,7 @@ The only register that causes an action rather than storing a value.
 
 ## 2.8 The complete register map
 
-**280 registers, byte addresses 0 to 1116.** `index = address / 4`.
+**282 registers, byte addresses 0 to 1124.** `index = address / 4`.
 
 Four regions, each with a fixed per-slot stride so that adding a field later
 does not move every address again:
@@ -1465,6 +1465,7 @@ does not move every address again:
 | **Settings** | 384 | 72 B (18 regs) | 18 | mostly RW | 384 – 959 |
 | **Unit** | 960 | — | 27 total | mixed | 960 – 1064 |
 | **Slot tuning** | 1068 | — | 13 total | RW | 1068 – 1116 |
+| **Reset report** | 1120 | — | 2 total | RO | 1120 – 1124 |
 
 The arithmetic closes exactly: runtime channel 7 ends at 383, immediately
 before the settings base; settings channel 7 ends at 959, immediately before
@@ -1475,9 +1476,9 @@ base.
 coefficients for the current and voltage control loops — sits above the unit
 block and is part of the reachable address space. Several documents, and the
 header comment in `registers.h` itself, still describe a 267-register map
-topping out at 1064; they predate that block. `BTS_TOTAL_REGISTERS` is 280 in
+topping out at 1064; they predate that block. `BTS_TOTAL_REGISTERS` is 282 in
 both headers, and both `web_api.c`'s POST ceiling and `ble_svc.c`'s range
-check already enforce 1116.
+check already enforce it.
 
 > **The settings region was compressed on 2026-09-22**, from 24 registers per
 > slot to 18, which moved the unit block down from 1152 to **960** and the top
@@ -1719,7 +1720,29 @@ block costs nothing per poll. See `supervision-and-state-design.md` §1.6.
 > before F-RAM can load — do not write a partial set through §1.13 expecting
 > to fill in the rest afterwards.
 
-**1116 is the top of the map.** A read past it repeats 1116 (§2.4).
+#### Reset report — 1120 to 1124
+
+| Address | Name | Access | Meaning |
+|---|---|---|---|
+| 1120 | `eResetCause` | RO | Why the unit last started, below |
+| 1124 | `eResetCount` | RO | Fault restarts since power-on. Stops at 255 |
+
+| Cause | Name | Meaning |
+|---|---|---|
+| 0 | `POWER_ON` | |
+| 1 | `EXTERNAL` | Reset pin, or the debugger |
+| 2 | `CPU1_HANG` | CPU1 stopped feeding its watchdog |
+| 3 | `CPU1_CRASH` | Illegal instruction, or an interrupt with no handler |
+| 4 | `HARDWARE` | Memory error or clock failure |
+| 5 | `SENSING` | A driving slot's ADS131M08 stopped, or lost its set-up |
+| 6 | `CPU2_LOST` | CPU2's heartbeat stopped |
+
+From 2 up it was a fault: every power stage was switched off, both cores
+restarted, and any slot that was running came back `PAUSED` + `RESTORED`. See
+`supervision-and-state-design.md` §4.5. Both read 0 until CPU1 has published
+them, at the same moment `eGroupSize` stops being 0.
+
+**1124 is the top of the map.** A read past it repeats 1124 (§2.4).
 
 #### Global voltage thresholds — 960 to 972
 

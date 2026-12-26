@@ -137,9 +137,14 @@ poll issues nothing but reads, so a BTS build that reloads only in
 mode command, however healthily the proxy is polling. Verify it against the
 I2C target read path, not just the write path, before trusting a long run.
 
-It is **not** over-current protection. Hardware over-current trips are
-disabled on this build and the software check in `BTS_tripEpwm()` remains the
-only fast protection.
+It is **not** over-current protection. That is the software check in
+`BTS_tripEpwm()` at 9 A and the unit's hardware comparators at 9.75 A.
+
+The opposite case, a fault on the **unit** itself, stops every slot at once.
+The unit restarts, the running slots come back paused, and an operator resumes
+them. `unit.reset_cause` and `unit.fault_restarts` in `GET /api/status`, the
+last line of `AT+SYSINFO?` and the panel's header say what happened. See
+`Docs/supervision-and-state-design.md` §4.5.
 
 The timeout is readable and writable at `eHostWatchdog_s` (1196) and appears
 in `GET /api/status` as `unit.watchdog_timeout_s`. Writing 0 disables it,

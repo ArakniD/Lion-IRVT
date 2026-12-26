@@ -1135,6 +1135,24 @@
 #define BTS_VIN_FILT_ALPHA         ((float32_t)0.25)
 
 //
+// Fault supervision - see serviceWatchdog() and serviceCpu2Heartbeat() in
+// bts_cpu1.c.
+//
+//   SENSE_FAULT_PASSES   3 ms A1 passes in a row a driving slot's converter may
+//                        deliver nothing new, or a bad status word
+//   CPU2_BEAT_TICKS      50 ms ticks without a beat from CPU2 (it beats every
+//                        125 ms) before it counts as lost
+//   ADS_STATUS_MASK      ADS131M08 STATUS bits that must read 0 once it is set
+//                        up: lock, resync, register-map and CRC faults, RESET,
+//                        and a word length other than the 16 bits we clock.
+//                        A converter that resets reads 0x05xx and shifts its
+//                        channel data out of place.
+//
+#define BTS_SENSE_FAULT_PASSES     (3U)
+#define BTS_CPU2_BEAT_TICKS        (20UL)
+#define BTS_ADS_STATUS_MASK        (0xFF00U)
+
+//
 // Input-bus foldback - see serviceBusFoldback() in bts_cpu1.c.
 //
 //   MARGIN_V   how far inside eDischargeRestrictV / eChargeRestrictV the bus

@@ -127,6 +127,12 @@ typedef struct {
      * channel[].consecutive_errors. */
     bool             online;
     uint32_t         consecutive_errors;  /* cycles in a row with no answer */
+
+    /* Why the C2000 last started - see bts_reset_cause_t - and its count of
+     * fault restarts since power-on. Read when the link comes up and every few
+     * seconds after. */
+    bts_reset_cause_t reset_cause;
+    uint32_t         reset_count;
     int64_t          last_poll_us;
 } bts_unit_status_t;
 
@@ -184,6 +190,13 @@ esp_err_t bts_link_init(const bts_link_config_t *config);
 
 /* Copies the current snapshot. Safe from any task. */
 void bts_link_get_snapshot(bts_snapshot_t *out);
+
+const char *bts_reset_cause_name(bts_reset_cause_t cause);
+/* The C2000's last start followed a fault, not a power-up or a reset pin. */
+static inline bool bts_reset_was_fault(const bts_unit_status_t *unit)
+{
+    return unit->reset_cause >= BTS_RESET_CPU1_HANG;
+}
 
 /* Single-register access. Both serialise on the bus mutex. */
 /*

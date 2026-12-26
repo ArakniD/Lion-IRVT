@@ -1459,7 +1459,19 @@ static void draw_header(const bts_snapshot_t *snap)
         snprintf(vin, sizeof(vin), "Vin %.2f", (double)snap->unit.input_voltage_v);
         band_text(84, 4, 0, vin, C_GREY, 1);
         const int gs = bts_group_size(&snap->unit);
-        if (gs > 1) {
+        /* Slots held because the unit faulted, not because the power went:
+         * said here until they are resumed or stopped. */
+        bool held_by_fault = false;
+        for (int ch = 0; ch < BTS_NUM_CHANNELS; ch++) {
+            held_by_fault |= bts_reset_was_fault(&snap->unit) &&
+                             snap->channel[ch].valid && snap->channel[ch].restored;
+        }
+        if (held_by_fault) {
+            char why[24];
+            snprintf(why, sizeof(why), "FAULT %s",
+                     bts_reset_cause_name(snap->unit.reset_cause));
+            band_text(156, 4, 0, why, C_RED, 1);
+        } else if (gs > 1) {
             char grp[16];
             snprintf(grp, sizeof(grp), "GROUPS OF %d", gs);
             band_text(156, 4, 0, grp, C_CYAN, 1);

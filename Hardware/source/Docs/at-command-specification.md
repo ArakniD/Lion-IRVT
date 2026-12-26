@@ -108,6 +108,10 @@ AT+T<n>ABORT            stop slot n, end its test and clear its fault
 AT+T<n>?                +T<n>=<state>,fault:<fault>,test_s:<s>,phase_s:<s>,mah:<mAh>,result_mah:<mAh>
 ```
 
+`AT+SYSINFO?`, also only on the ESP32, ends with a line for the unit:
+`+SYSINFO=unit_reset:<cause>,fault_restarts:<n>`. See the reset report in
+[`api-specification.md`](api-specification.md).
+
 `mah` is the current phase's count, `result_mah` the last measured discharge.
 A start that is refused answers `ERROR: Refused`.
 
@@ -162,7 +166,7 @@ float32.
 ## 4. Register names
 
 Every register in the map has a short and a long name, both accepted. The
-table is `uartRegConfig[]` in `registers.c` — **280 registers, 114 read-only,
+table is `uartRegConfig[]` in `registers.c` — **282 registers, 116 read-only,
 166 writable.**
 
 | Example | Short | Long |

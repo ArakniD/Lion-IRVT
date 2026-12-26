@@ -54,8 +54,13 @@
 // block. Written once by the system builder and persisted in F-RAM.
 //
 #define NUM_TUNING_REGISTERS    (13)
+//
+// Reset report: 2 registers at 1120-1124, appended above the tuning block.
+//
+#define NUM_RESET_REGISTERS     (2)
 #define TOTAL_REGISTERS (NUM_RUNTIME_REGISTERS + NUM_SETTINGS_REGISTERS + \
-                         NUM_UNIT_REGISTERS + NUM_TUNING_REGISTERS)  // 280
+                         NUM_UNIT_REGISTERS + NUM_TUNING_REGISTERS + \
+                         NUM_RESET_REGISTERS)                        // 282
 
 // CAN bus configuration
 #define CAN_BITRATE 500000 // 500 kbps
@@ -455,7 +460,28 @@ typedef enum {
     eDCL_CV_B2 = 1108,
     eDCL_CV_A1 = 1112,
     eDCL_CV_A2 = 1116,
+    //
+    // Why the unit last started, and how many times the watchdog or a fault
+    // handler has restarted it since power-on. RO. See BTS_resetCause.
+    //
+    eResetCause = 1120,
+    eResetCount = 1124,
 } RegisterAddress;
+
+//
+// eResetCause. Every value from eResetCpu1Hang up is a fault: CPU1 switched
+// the power stages off and restarted both cores, and any slot that was running
+// is restored PAUSED, for an operator to resume.
+//
+typedef enum {
+    eResetPowerOn     = 0,
+    eResetExternal    = 1,   // reset pin, or the debugger
+    eResetCpu1Hang    = 2,   // nothing fed the watchdog
+    eResetCpu1Crash   = 3,   // illegal instruction, or an interrupt with no handler
+    eResetHardware    = 4,   // NMI: memory error, clock failure
+    eResetSensing     = 5,   // a driving slot's ADS131M08 stopped or lost its setup
+    eResetCpu2Lost    = 6,   // CPU2's heartbeat stopped
+} BTS_resetCause;
 
 //
 // Sub-blocks within a slot's settings region. The calibration group is 12
@@ -965,6 +991,7 @@ typedef struct {
 typedef struct {
     uint32_t wdPauseSeq;     // bumped once per watchdog expiry
     uint32_t restoreFlags;   // 3 bits per slot: BTS_STATE_F_* << (ch * 3)
+    uint32_t heartbeat;      // 8 Hz while CPU2's main loop AND timer both run
 } BTS_supervision;
 
 //
@@ -1030,6 +1057,8 @@ typedef struct {
     uint32_t  slotMode;                  // mirrors eSlotMode,   0-7
     uint32_t  slotEnable;                // mirrors eSlotEnable, 0-7
     uint32_t  groupSize;                 // mirrors eGroupSize,  1/2/4/8
+    uint32_t  resetCause;                // mirrors eResetCause, BTS_resetCause
+    uint32_t  resetCount;                // mirrors eResetCount
     //
     // ADS131M08 engineering values, mirrors eChX_SenseVoltage/SenseCurrent.
     //
@@ -1200,6 +1229,7 @@ typedef struct
 //   settings  18 regs/slot  eCh0_Mode    .. eCh7_VoutOffset_V
 //   unit      27 regs total eChargeDisableV .. eCalTemp_C
 //   tuning    13 regs total eDCL_CC_B0      .. eDCL_CV_A2   (unit-wide, RW)
+//   reset      2 regs total eResetCause     .. eResetCount  (RO)
 //
 // The tuning block has no per-slot stride and is indexed by
 // BTS_TUNING_BASE_ADDR rather than through a BASE(ch) macro.

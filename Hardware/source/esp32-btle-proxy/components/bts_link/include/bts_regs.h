@@ -52,6 +52,7 @@
  *   settings  RW   base 384   stride 72 B (18 regs)    384 - 959
  *   unit      mixed base 960                           960 - 1064
  *   tuning    RW   base 1068  13 regs, unit-wide       1068 - 1116
+ *   reset     RO   base 1120  2 regs                   1120 - 1124
  *
  * This comment described the v1 map long after the values below moved to
  * v2.1 - settings went to an 18-register stride when the charge and
@@ -82,7 +83,7 @@ extern "C" {
 #define BTS_I2C_ADDRESS         0x50
 #define BTS_NUM_CHANNELS        8
 #define BTS_REGISTER_SIZE       4
-#define BTS_TOTAL_REGISTERS     280
+#define BTS_TOTAL_REGISTERS     282
 
 /* Region bases and per-channel byte strides. */
 #define BTS_RT_BASE             0
@@ -226,6 +227,27 @@ extern "C" {
 
 #define BTS_TUNING_BASE                 BTS_REG_DCL_CC_B0
 #define BTS_TUNING_COUNT                13
+
+/*
+ * Why the C2000 last started, and how many times its watchdog or a fault
+ * handler has restarted it since power-on. Both read 0 on firmware from
+ * before v0.5.0, which has no such registers.
+ */
+#define BTS_REG_RESET_CAUSE             1120
+#define BTS_REG_RESET_COUNT             1124
+
+typedef enum {
+    BTS_RESET_POWER_ON   = 0,
+    BTS_RESET_EXTERNAL   = 1,   /* reset pin, or the debugger */
+    /* From here up it was a fault: every stage was switched off, both cores
+     * restarted, and running slots came back PAUSED. */
+    BTS_RESET_CPU1_HANG  = 2,
+    BTS_RESET_CPU1_CRASH = 3,
+    BTS_RESET_HARDWARE   = 4,   /* memory error or clock failure */
+    BTS_RESET_SENSING    = 5,   /* current and voltage converter stopped */
+    BTS_RESET_CPU2_LOST  = 6,
+    BTS_RESET_CAUSE_COUNT,
+} bts_reset_cause_t;
 
 /*
  * Unit poll window: eCalibrationMode (976) .. eHostWatchdog_s (1004), the
