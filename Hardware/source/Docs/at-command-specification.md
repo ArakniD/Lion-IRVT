@@ -99,6 +99,18 @@ AT+C<n>PAUSE            pause slot n (0-7)
 AT+C<n>RESUME           resume slot n
 ```
 
+The ESP32 console adds the test sequence, which lives there and not in the
+unit. `n` is 0-7 here too:
+
+```
+AT+T<n>START            start slot n's test, from its saved profile
+AT+T<n>ABORT            stop slot n, end its test and clear its fault
+AT+T<n>?                +T<n>=<state>,fault:<fault>,test_s:<s>,phase_s:<s>,mah:<mAh>,result_mah:<mAh>
+```
+
+`mah` is the current phase's count, `result_mah` the last measured discharge.
+A start that is refused answers `ERROR: Refused`.
+
 Every line is terminated `\r` or `\n`; every response ends `\r\n`.
 
 **A bare `AT` is ignored, deliberately.** Both consoles test for the `AT+`

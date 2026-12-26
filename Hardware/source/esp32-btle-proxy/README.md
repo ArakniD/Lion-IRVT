@@ -193,8 +193,8 @@ solved on the BTS side; the **host-commanded reset** half is not:
 elapsed time at the 250 ms poll and does not lose a partial interval at the
 ends of a run. The BTS's own counters are read
 each poll and reported beside it (`bts_raw` in the result JSON, `bts` in the
-slot status) so the two can be compared. `try_reset_bts_accumulators()` still
-issues the write for a future build that makes the registers writable.
+slot status) so the two can be compared. They are read-only to a host, so
+nothing here tries to zero them.
 
 For a slot the BTS is holding paused, the **BTS's** counters are the ones
 reported: the run may predate this boot entirely, and where both exist the
@@ -279,6 +279,26 @@ state including `IDLE`, when the unit reports the slot paused — a watchdog
 timeout, or a run restored from F-RAM at boot. That is not a fault and not an
 idle slot: starting or reconfiguring it is refused until an operator resumes
 or aborts it.
+
+### A restart of this board does not end a test
+
+Every run is checkpointed to flash (the `results` partition) at each phase
+change and every two minutes. The C2000 does the regulating, so it carries on
+through a reset here, keeps its own limits and goes on counting. At boot, a
+slot with a checkpoint is left alone until the unit says what it is doing:
+
+| The slot is | What happens |
+|---|---|
+| running, or paused, in the right direction | the phase carries on, with the mAh the unit counted meanwhile added. A pause still needs an operator |
+| ended by the unit | the phase finishes normally |
+| resting, at the same voltage | the rest carries on |
+| resting, at another voltage | `ABORTED` - the cell was changed |
+| stopped, when it should be running | `BTS_STOPPED` fault |
+
+A board that is down for more than the 30 s host watchdog comes back to paused
+slots. A run restored five times without lasting two minutes is dropped, in
+case it is what causes the resets. A slot with no checkpoint is stopped at
+boot, as before.
 
 ### Direct runs
 
@@ -665,11 +685,9 @@ handling the previous one, and a slot start written straight after its limits
 was the one lost - the slot never ran. See `ToDo/09`. A start the unit still
 has not acted on after a second is re-sent once.
 
-**An update is refused while any slot is running** (`409`). The restart stops
-every slot that is not paused — `test_engine_init()` has to, since a freshly
-booted proxy cannot know what an unheld channel is doing — so an update in the
-middle of a shift would end every test. Pause or finish them first, or add
-`?force=1` to the URL if you mean it.
+**An update is refused while any slot is running** (`409`). It ends every test,
+because it stops the slots itself to shed load before writing. Pause or finish
+them first, or add `?force=1` to the URL if you mean it.
 
 ### What the key is, and is not
 

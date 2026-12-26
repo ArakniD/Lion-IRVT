@@ -1135,6 +1135,25 @@
 #define BTS_VIN_FILT_ALPHA         ((float32_t)0.25)
 
 //
+// Input-bus foldback - see serviceBusFoldback() in bts_cpu1.c.
+//
+//   MARGIN_V   how far inside eDischargeRestrictV / eChargeRestrictV the bus
+//              is held
+//   GAIN       fractional change of the current scale per volt of error, per
+//              C1() pass; GAIN_FAST applies once the restrict limit is passed
+//   STEP_UP    most the scale may grow in one pass
+//   STEP_DOWN  most it may shrink to in one pass
+//   FLOOR      smallest scale; with the bus still past its limit there, the
+//              reference goes to zero and the slot idles until it recovers
+//
+#define BTS_BUS_FOLD_MARGIN_V      ((float32_t)0.10)
+#define BTS_BUS_FOLD_GAIN          ((float32_t)0.25)
+#define BTS_BUS_FOLD_GAIN_FAST     ((float32_t)0.50)
+#define BTS_BUS_FOLD_STEP_UP       ((float32_t)1.05)
+#define BTS_BUS_FOLD_STEP_DOWN     ((float32_t)0.50)
+#define BTS_BUS_FOLD_FLOOR         ((float32_t)0.01)
+
+//
 // Full-scale divisor for the ADS131M08 sample ring.
 //
 // This tracks the configured SPI WORD length, NOT the converter's silicon

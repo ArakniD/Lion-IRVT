@@ -609,6 +609,11 @@ typedef struct {
 #define BTS_STATUS_BALANCING         19U
 #define BTS_STATUS_READY             20U
 #define BTS_STATUS_SOFT_START        21U
+//
+// Running below its set current because the input bus is at the edge of its
+// window - see serviceBusFoldback(). Not a fault, and it clears by itself.
+//
+#define BTS_STATUS_BUS_LIMITED       22U
 #define BTS_STATUS_END               BTS_STATUS_FINISHED
 #define BTS_STATUS_WD_TRIPPED        17U  /* paused by the host watchdog   */
 #define BTS_STATUS_RESTORED          18U  /* paused by a FRAM boot restore */

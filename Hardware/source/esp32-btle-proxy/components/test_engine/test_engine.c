@@ -66,8 +66,19 @@ static const char *TAG = "test_engine";
  */
 #define MODE_GRACE_MS           3000
 
-/* Consecutive failed poll cycles before a running channel is shut down. */
-#define BTS_OFFLINE_TICKS       20
+/* Failed polls in a row OF THIS SLOT before it is shut down. */
+#define BTS_OFFLINE_POLLS       20
+
+/*
+ * How many separate polls have to agree before a reading is acted on.
+ *
+ * Counted in polls, not ticks: the tick (250 ms) is slightly faster than the
+ * poll (~280 ms), so two ticks can see the same sample. A fault needs three
+ * (~0.8 s) and a phase ending two - one bad sample decides neither. The C2000's
+ * own trips act in microseconds and do not wait for any of this.
+ */
+#define FAULT_POLLS             3
+#define DONE_POLLS              2
 
 #define NO_CELL_VOLTAGE_V       0.30f
 #define REVERSED_VOLTAGE_V      (-0.05f)
@@ -104,6 +115,30 @@ static const char *TAG = "test_engine";
 /* Input-window fault: must be reported this many ticks in a row. */
 #define UNIT_STATE_TICKS        4       /* 1 s at TICK_MS */
 
+/*
+ * RUN CHECKPOINTS - see "Run persistence" below.
+ *
+ * A checkpoint is written on every phase change and every CKPT_INTERVAL_S
+ * while a slot is active. The mAh a reset would lose are NOT what the interval
+ * protects: the C2000 goes on counting while this board is down, so they are
+ * read back from it. ~0.5 KB per write in a 128 KB partition is years of
+ * flash life at eight slots.
+ */
+#define CKPT_INTERVAL_S         120
+/* The C2000's counters are zeroed by a start; do not record them before the
+ * poll can have seen that. */
+#define CKPT_SETTLE_S           3
+/* How long to wait at boot for the unit to say what a saved slot is doing. */
+#define RESTORE_WAIT_S          60
+/* Polls a slot must read stopped before that is believed (~3 s): a C2000 that
+ * is itself booting reads stopped until it has restored its own runs. */
+#define RESTORE_STOPPED_POLLS   10
+/* Restores of one run with no periodic checkpoint in between. More than this
+ * is a reset loop, and the run may be what is causing it. */
+#define RESTORE_MAX_TRIES       5
+/* A resting cell further than this from its last voltage is another cell. */
+#define RESTORE_CELL_TOL_V      0.15f
+
 typedef struct {
     slot_state_t            state;
     slot_fault_t            fault;
@@ -136,6 +171,13 @@ typedef struct {
     /* Consecutive ticks the unit has reported its input outside the window. */
     uint8_t                 unit_state_ticks;
 
+    /* FAULT_POLLS / DONE_POLLS bookkeeping - see held() and tick_slot(). */
+    int64_t                 seen_poll_us;
+    bool                    new_poll;
+    slot_fault_t            pending_fault;
+    uint8_t                 fault_polls;
+    uint8_t                 done_polls;
+
     /*
      * The powered state a BTS_PAUSED slot goes back to on a resume, or IDLE
      * when there is nothing to pick up: a slot restored from F-RAM after a
@@ -154,6 +196,16 @@ typedef struct {
 
     bool                    changed;     /* pending notification */
 
+    /* Run persistence. `restore` is set at boot for a slot with a saved run,
+     * until the unit has said what the slot is doing. */
+    bool                    restore;
+    uint8_t                 restore_polls;
+    uint8_t                 restore_tries;
+    bool                    ckpt_saved;     /* a checkpoint exists in flash */
+    bool                    ckpt_power;
+    slot_state_t            ckpt_state;
+    int64_t                 ckpt_us;
+
     slot_result_t           result;
 } slot_ctx_t;
 
@@ -161,6 +213,18 @@ static slot_ctx_t        s_slot[SLOT_COUNT];
 static SemaphoreHandle_t s_lock;
 static slot_change_cb_t  s_change_cb;
 static bool              s_ready;
+
+/*
+ * The last status read out for each slot, handed back when s_lock cannot be
+ * had in time.
+ *
+ * Starting a phase holds s_lock for ~240 ms of paced register writes, longer
+ * than test_engine_get_status() waits, and it used to answer with zeros - an
+ * IDLE, unconfigured slot at 0 V. The panel, BLE and Home Assistant all showed
+ * running slots as reset whenever any one of them started.
+ */
+static slot_status_t     s_last_status[SLOT_COUNT];
+static SemaphoreHandle_t s_last_status_lock;
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                      */
@@ -175,7 +239,7 @@ static const char *k_state_names[SLOT_STATE_COUNT] = {
 static const char *k_fault_names[SLOT_FAULT_COUNT] = {
     "NONE", "OVER_TEMP", "UNDER_TEMP", "OVER_CURRENT", "CMPSS_TRIP",
     "GPIO_TRIP", "TIMEOUT", "BTS_OFFLINE", "UNIT_STATE", "NO_CELL",
-    "CELL_REVERSED", "COMMS", "OVER_VOLTAGE", "DISCONNECT",
+    "CELL_REVERSED", "COMMS", "OVER_VOLTAGE", "DISCONNECT", "BTS_STOPPED",
 };
 
 const char *slot_state_name(slot_state_t state)
@@ -236,7 +300,26 @@ static void enter_state(uint8_t slot, slot_state_t state)
     c->power_started    = false;
     c->reverse_ticks    = 0;
     c->unit_state_ticks = 0;
+    c->pending_fault    = SLOT_FAULT_NONE;
+    c->fault_polls      = 0;
+    c->done_polls       = 0;
     c->changed          = true;
+}
+
+/*
+ * True once `cond` has held for DONE_POLLS separate polls. Call it on every
+ * tick, with cond false too - that is what restarts the count.
+ */
+static bool held(slot_ctx_t *c, bool cond)
+{
+    if (!cond) {
+        c->done_polls = 0;
+        return false;
+    }
+    if (c->new_poll && c->done_polls < DONE_POLLS) {
+        c->done_polls++;
+    }
+    return c->done_polls >= DONE_POLLS;
 }
 
 static void fail(uint8_t slot, slot_fault_t fault)
@@ -333,26 +416,27 @@ static void retry_unstarted(uint8_t slot, const bts_channel_state_t *ch)
     }
 }
 
-/*
- * The specified "reset the watt and current counters in the BTS via
- * registers" step.
- *
- * The registers are REG_ACCESS_RO and i2cSlaveISR() drops host writes to
- * them, so this cannot succeed - but it no longer needs to. The BTS zeroes
- * a direction's set itself the moment that direction starts, so by the time
- * the mode write below lands the counters are already at zero. The write is
- * kept so a later build that does make them writable needs no change here.
- */
-static void try_reset_bts_accumulators(uint8_t slot)
-{
-    (void)bts_link_write_reg(BTS_RT_ADDR(slot, BTS_RT_DISCHARGE_MAH), 0.0f);
-    (void)bts_link_write_reg(BTS_RT_ADDR(slot, BTS_RT_DISCHARGE_MWH), 0.0f);
-    (void)bts_link_write_reg(BTS_RT_ADDR(slot, BTS_RT_DISCHARGE_SECONDS), 0.0f);
-}
-
 /* ------------------------------------------------------------------ */
 /* Per-tick safety checks                                             */
 /* ------------------------------------------------------------------ */
+
+/* The run was commanded long enough ago for the unit's status to be about it. */
+static bool mode_settled(const slot_ctx_t *c, const bts_channel_state_t *ch)
+{
+    return ch->valid && c->power_started && !ch->paused &&
+           (esp_timer_get_time() - c->mode_issued_us) >= (MODE_GRACE_MS * 1000LL);
+}
+
+/*
+ * The unit shows the slot stopped without saying the run ended: it refused the
+ * start, or something other than this engine stopped it.
+ */
+static bool bts_dropped(const slot_ctx_t *c, const bts_channel_state_t *ch)
+{
+    return mode_settled(c, ch) &&
+           (ch->status_bits & BTS_STATUS_STOPPED) &&
+           !(ch->status_bits & (BTS_STATUS_RUNNING | BTS_STATUS_ENDED_MASK));
+}
 
 /*
  * Returns the fault to raise, or SLOT_FAULT_NONE.
@@ -366,14 +450,19 @@ static slot_fault_t check_safety(uint8_t slot, const bts_snapshot_t *snap)
     const slot_ctx_t          *c  = &s_slot[slot];
     const bts_channel_state_t *ch = &snap->channel[slot];
 
-    if (!snap->unit.online && snap->unit.consecutive_errors >= BTS_OFFLINE_TICKS) {
+    /*
+     * This slot's own reads. It used to be the unit's count, which went up
+     * when ANY slot's read failed - so one slot that would not read back
+     * faulted every running test. A unit that is really gone fails all eight.
+     */
+    if (ch->consecutive_errors >= BTS_OFFLINE_POLLS) {
         return SLOT_FAULT_BTS_OFFLINE;
     }
     if (!ch->valid) {
         /*
-         * A single bad channel read is tolerated - the unit-level check
-         * above catches a sustained outage, and faulting a slot on one
-         * dropped I2C transaction would make the tester unusable.
+         * A single bad channel read is tolerated - the check above catches a
+         * sustained outage, and faulting a slot on one dropped I2C
+         * transaction would make the tester unusable.
          */
         return SLOT_FAULT_NONE;
     }
@@ -440,6 +529,18 @@ static slot_fault_t check_safety(uint8_t slot, const bts_snapshot_t *snap)
         } else if (++cm->unit_state_ticks >= UNIT_STATE_TICKS) {
             return SLOT_FAULT_UNIT_STATE;
         }
+
+        /*
+         * Stopped, and the unit does not say the run ended. That is not a
+         * finished phase. It used to be taken for one: with six slots
+         * discharging at 8 A the input bus passed its limit, the unit stopped
+         * all six, and every test moved on - half-discharged cells recorded as
+         * their full capacity (2026-12-26). A bare run just ends; it has no
+         * result to get wrong.
+         */
+        if (!bad_input && c->state != SLOT_STATE_DIRECT && bts_dropped(c, ch)) {
+            return SLOT_FAULT_BTS_STOPPED;
+        }
     }
 
     const uint32_t limit_min = c->config.max_duration_minutes
@@ -453,35 +554,26 @@ static slot_fault_t check_safety(uint8_t slot, const bts_snapshot_t *snap)
 }
 
 /*
- * Whether the BTS has stopped a channel we asked to run.
- *
- * A secondary termination signal only - the engine does not depend on it,
- * because status[].finished is never asserted by the current BTS firmware
- * (see test_engine.h). It does catch the case where the BTS stops a channel
- * on its own, e.g. an input-voltage excursion.
+ * Whether the BTS says the run we asked for has ENDED: V_MIN reached, or a
+ * charge tapered. Only its END bit says that; a slot that merely reads stopped
+ * is bts_dropped(), and a fault.
  *
  * A pause is explicitly NOT "done": the run is intact and resumable, and
  * treating it as a termination would write a truncated result.
  */
 static bool bts_says_done(const slot_ctx_t *c, const bts_channel_state_t *ch)
 {
-    if (!ch->valid || !c->power_started) {
-        return false;
-    }
-    if ((esp_timer_get_time() - c->mode_issued_us) < (MODE_GRACE_MS * 1000LL)) {
-        return false;
-    }
-    if (ch->paused) {
-        return false;
-    }
-    if (ch->status_bits & BTS_STATUS_ENDED_MASK) {
-        return true;
-    }
-    if ((ch->status_bits & BTS_STATUS_STOPPED) &&
-        !(ch->status_bits & BTS_STATUS_RUNNING)) {
-        return true;
-    }
-    return false;
+    return mode_settled(c, ch) && (ch->status_bits & BTS_STATUS_ENDED_MASK);
+}
+
+/*
+ * Whether a charge has tapered. Never while the unit is holding the current
+ * back for its input bus - that current is low for another reason.
+ */
+static bool charge_tapered(const slot_ctx_t *c, const bts_channel_state_t *ch)
+{
+    return !(ch->status_bits & BTS_STATUS_BUS_LIMITED) &&
+           fabsf(ch->sense_current_a) <= c->profile.charge_term_current_a;
 }
 
 /* ------------------------------------------------------------------ */
@@ -536,12 +628,11 @@ static void tick_check_rest(uint8_t slot, const bts_channel_state_t *ch)
 
     const float v = ch->sense_voltage_v;
 
-    if (v < REVERSED_VOLTAGE_V) {
-        fail(slot, SLOT_FAULT_CELL_REVERSED);
-        return;
-    }
     if (v < NO_CELL_VOLTAGE_V) {
-        fail(slot, SLOT_FAULT_NO_CELL);
+        if (held(c, true)) {
+            fail(slot, (v < REVERSED_VOLTAGE_V) ? SLOT_FAULT_CELL_REVERSED
+                                                : SLOT_FAULT_NO_CELL);
+        }
         return;
     }
 
@@ -600,12 +691,12 @@ static void tick_charge(uint8_t slot, const bts_channel_state_t *ch)
      * host-side check.
      */
     const bool in_cv      = ch->const_voltage;
-    const bool tapered    = fabsf(ch->sense_current_a) <= c->profile.charge_term_current_a;
+    const bool tapered    = charge_tapered(c, ch);
     const bool at_voltage = ch->sense_voltage_v >= c->profile.charge_v_max - 0.005f;
 
-    if ((in_cv && tapered) ||
-        (at_voltage && tapered && seconds_since(c->mode_issued_us) > 30) ||
-        bts_says_done(c, ch)) {
+    if (held(c, (in_cv && tapered) ||
+                (at_voltage && tapered && seconds_since(c->mode_issued_us) > 30) ||
+                bts_says_done(c, ch))) {
         bts_link_stop_channel(slot);
         coulomb_stop(&c->charge_cc);
         ESP_LOGI(TAG, "slot %u: charge complete, %.0f mAh in, resting %u min",
@@ -635,10 +726,9 @@ static void tick_discharge(uint8_t slot, const bts_channel_state_t *ch)
     if (!c->power_started) {
         /*
          * Order matters: zero the counters, then initiate. The BTS zeroes
-         * its own pair on the mode write (see try_reset_bts_accumulators);
-         * the local integrator is what produces the reported figures.
+         * its own set on the mode write - its counters are read-only to a
+         * host; the local integrator is what produces the reported figures.
          */
-        try_reset_bts_accumulators(slot);
         coulomb_reset(&c->discharge_cc);
         if (start_power(slot, BTS_MODE_RUN_DISCHARGE) != ESP_OK) {
             fail(slot, SLOT_FAULT_COMMS);
@@ -683,7 +773,9 @@ static void tick_discharge(uint8_t slot, const bts_channel_state_t *ch)
     }
     const bool held_at_floor = c->reverse_ticks >= REVERSE_CURRENT_TICKS;
 
-    if ((under_load && at_cutoff) || held_at_floor || bts_says_done(c, ch)) {
+    const bool ended = held(c, (under_load && at_cutoff) || bts_says_done(c, ch));
+
+    if (ended || held_at_floor) {
         if (held_at_floor) {
             ESP_LOGW(TAG, "slot %u: discharge reading +%.2f A at %.3f V - the "
                           "unit is holding the cell at its floor; ending the "
@@ -772,7 +864,9 @@ static void tick_recharge(uint8_t slot, const bts_channel_state_t *ch,
     const bool at_target  = c->charge_cc.mah >= (double)c->recharge_target_mah;
     const bool at_ceiling = ch->sense_voltage_v >= c->profile.charge_v_max;
 
-    if (at_target || at_ceiling || bts_says_done(c, ch)) {
+    const bool ended = held(c, at_ceiling || bts_says_done(c, ch));
+
+    if (at_target || ended) {
         bts_link_stop_channel(slot);
         coulomb_stop(&c->charge_cc);
 
@@ -821,13 +915,24 @@ static void enter_bts_paused(uint8_t slot, const bts_channel_state_t *ch)
     }
 
     /*
-     * A restored slot was never this engine's run - the ESP32 restarted too,
-     * or the BTS kept the run across a reset the engine never saw - so there
-     * is no sequence to go back to. It resumes as a bare run in the direction
-     * the BTS held. CHECK_REST and the two rests have no power to resume; a
-     * pause landing in one of them returns to it.
+     * A slot restored from F-RAM is this engine's own run if the engine is
+     * still in a powered phase going the same way: only the C2000 reset, and
+     * its counters came back with it. The phase is kept, so an operator resume
+     * carries the TEST on. Every restored slot used to be reduced to a bare
+     * run, so one C2000 reset cancelled all eight sequences.
+     *
+     * Otherwise - the ESP32 restarted too, or the direction does not match -
+     * there is no sequence to go back to, and it resumes as a bare run in the
+     * direction the BTS held. CHECK_REST and the two rests have no power to
+     * resume; a pause landing in one of them returns to it.
      */
-    if (c->state == SLOT_STATE_IDLE || ch->restored) {
+    const bool bts_charging = (ch->status_bits & BTS_STATUS_CHARGING) != 0;
+    const bool we_charge    = (c->state == SLOT_STATE_DIRECT)
+                                  ? c->direct_charge
+                                  : (c->state != SLOT_STATE_DISCHARGE);
+    const bool own_run      = state_is_powered(c->state) && we_charge == bts_charging;
+
+    if (c->state == SLOT_STATE_IDLE || (ch->restored && !own_run)) {
         c->resume_state = SLOT_STATE_DIRECT;
         c->direct_charge = (ch->status_bits & BTS_STATUS_CHARGING) != 0;
     } else {
@@ -944,11 +1049,10 @@ static void tick_direct(uint8_t slot, const bts_channel_state_t *ch)
         return;
     }
 
-    bool done = bts_says_done(c, ch);
+    bool done = bts_says_done(c, ch) || bts_dropped(c, ch);
     if (c->direct_charge) {
         /* The BTS ends a charge on its own CV taper; this is the fallback. */
-        done = done || (ch->const_voltage &&
-                        fabsf(ch->sense_current_a) <= c->profile.charge_term_current_a);
+        done = done || (ch->const_voltage && charge_tapered(c, ch));
     } else {
         const bool under_load = fabsf(ch->sense_current_a) > 0.05f;
         done = done || (under_load && ch->sense_voltage_v <= c->profile.discharge_v_min);
@@ -965,7 +1069,7 @@ static void tick_direct(uint8_t slot, const bts_channel_state_t *ch)
         }
     }
 
-    if (done) {
+    if (held(c, done)) {
         bts_link_stop_channel(slot);
         ESP_LOGI(TAG, "slot %u: direct %s ended at %.3f V", slot,
                  c->direct_charge ? "charge" : "discharge", ch->sense_voltage_v);
@@ -974,10 +1078,386 @@ static void tick_direct(uint8_t slot, const bts_channel_state_t *ch)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Run persistence                                                    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Every active run is checkpointed to flash, so a reset of THIS board does not
+ * end the tests it is running.
+ *
+ * A test used to live in RAM only, and the boot sweep stopped every slot, so
+ * one brownout or panic cancelled eight sequences. But the C2000 does the
+ * regulating: it carries on through a reset here, holds its own voltage and
+ * current limits, goes on counting mAh, and pauses the slots by itself after
+ * 30 s without a host. All that is lost is which phase each slot was in.
+ *
+ * At boot a slot with a checkpoint is left alone, and once the unit has said
+ * what that slot is doing:
+ *
+ *   running, or paused, the right way   the phase is taken up where it is, and
+ *                                       what the unit counted meanwhile added.
+ *                                       A pause still needs an operator
+ *   ended                               taken up, and finishes normally
+ *   resting, same cell voltage          the rest carries on
+ *   resting, another voltage            ABORTED - the cell was changed
+ *   stopped, when it should be running  BTS_STOPPED fault
+ *
+ * Kept in the `results` partition, away from the WiFi and profile settings.
+ */
+#define RUN_PARTITION   "results"
+#define RUN_NAMESPACE   "runs"
+#define RUN_VERSION     1u
+
+typedef struct {
+    uint32_t          version;
+    slot_state_t      phase;            /* for a held slot, what it resumes to */
+    bool              powered;          /* the start had been sent */
+    bool              direct_charge;
+    uint8_t           tries;
+    uint32_t          test_s;
+    uint32_t          phase_s;
+    uint32_t          discharge_s;
+    uint32_t          charge_s;
+    float             recharge_target_mah;
+    float             cell_v;
+    /* The unit's own counters for the phase's direction, at this instant. */
+    float             bts_mah;
+    float             bts_mwh;
+    float             bts_s;
+    coulomb_counter_t discharge_cc;
+    coulomb_counter_t charge_cc;
+    slot_config_t     config;           /* the serial number included */
+    slot_result_t     result;
+} run_blob_t;
+
+static run_blob_t s_run_blob;           /* under s_lock; too large for a stack */
+
+static bool phase_charges(slot_state_t phase, bool direct_charge)
+{
+    return (phase == SLOT_STATE_DIRECT) ? direct_charge
+                                        : (phase != SLOT_STATE_DISCHARGE);
+}
+
+static void run_key(uint8_t slot, char *buf, size_t len)
+{
+    snprintf(buf, len, "r%u", (unsigned)slot);
+}
+
+static bool run_load(uint8_t slot, run_blob_t *out)
+{
+    nvs_handle_t h;
+    if (nvs_open_from_partition(RUN_PARTITION, RUN_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    char key[8];
+    run_key(slot, key, sizeof(key));
+    size_t len = sizeof(*out);
+    const esp_err_t err = nvs_get_blob(h, key, out, &len);
+    nvs_close(h);
+    return err == ESP_OK && len == sizeof(*out) && out->version == RUN_VERSION &&
+           out->phase < SLOT_STATE_COUNT;
+}
+
+/* NULL erases. */
+static esp_err_t run_store(uint8_t slot, const run_blob_t *blob)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open_from_partition(RUN_PARTITION, RUN_NAMESPACE,
+                                            NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    char key[8];
+    run_key(slot, key, sizeof(key));
+    err = (blob != NULL) ? nvs_set_blob(h, key, blob, sizeof(*blob))
+                         : nvs_erase_key(h, key);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+static void run_forget(uint8_t slot)
+{
+    slot_ctx_t *c = &s_slot[slot];
+    c->restore = false;
+    if (c->ckpt_saved) {
+        (void)run_store(slot, NULL);
+        c->ckpt_saved = false;
+    }
+}
+
+/* Called for every slot after its tick, with s_lock held. */
+static void run_checkpoint(uint8_t slot, const bts_channel_state_t *ch)
+{
+    slot_ctx_t *c = &s_slot[slot];
+
+    if (c->restore) {
+        return;             /* the saved run has not been taken up yet */
+    }
+
+    const bool held_run = (c->state == SLOT_STATE_BTS_PAUSED);
+    const slot_state_t phase = held_run ? c->resume_state : c->state;
+
+    if (phase == SLOT_STATE_IDLE || phase == SLOT_STATE_COMPLETE ||
+        phase == SLOT_STATE_FAULT || phase == SLOT_STATE_ABORTED) {
+        run_forget(slot);
+        return;
+    }
+
+    const bool    powered = state_is_powered(phase) && (held_run || c->power_started);
+    const int64_t now     = esp_timer_get_time();
+    const bool    moved   = !c->ckpt_saved || c->ckpt_state != c->state ||
+                            c->ckpt_power != powered;
+    const bool    due     = now - c->ckpt_us >= CKPT_INTERVAL_S * 1000000LL;
+
+    if (!moved && !due) {
+        return;
+    }
+    if (powered && (!ch->valid ||
+                    (!held_run && now - c->mode_issued_us < CKPT_SETTLE_S * 1000000LL))) {
+        return;             /* next tick */
+    }
+
+    run_blob_t *b = &s_run_blob;
+    memset(b, 0, sizeof(*b));
+    b->version             = RUN_VERSION;
+    b->phase               = phase;
+    b->powered             = powered;
+    b->direct_charge       = c->direct_charge;
+    b->tries               = 0;
+    b->test_s              = test_elapsed_s(c);
+    b->phase_s             = seconds_since(c->state_entered_us);
+    b->discharge_s         = (uint32_t)coulomb_elapsed_s(&c->discharge_cc);
+    b->charge_s            = (uint32_t)coulomb_elapsed_s(&c->charge_cc);
+    b->recharge_target_mah = c->recharge_target_mah;
+    b->cell_v              = ch->sense_voltage_v;
+    if (powered) {
+        const bool chg = phase_charges(phase, c->direct_charge);
+        b->bts_mah = chg ? ch->charge_mah     : ch->discharge_mah;
+        b->bts_mwh = chg ? ch->charge_mwh     : ch->discharge_mwh;
+        b->bts_s   = chg ? ch->charge_seconds : ch->discharge_seconds;
+    }
+    b->discharge_cc = c->discharge_cc;
+    b->charge_cc    = c->charge_cc;
+    b->config       = c->config;
+    b->result       = c->result;
+
+    const esp_err_t err = run_store(slot, b);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "slot %u: run not checkpointed (%s)", slot, esp_err_to_name(err));
+    }
+    /* Recorded even on a failure, so a full or broken partition is retried
+     * every CKPT_INTERVAL_S rather than every tick. */
+    c->ckpt_saved    = true;
+    c->ckpt_state    = c->state;
+    c->ckpt_power    = powered;
+    c->ckpt_us       = now;
+}
+
+/* Puts a counter's clock back to where the run's was. */
+static void restore_counter(coulomb_counter_t *cc, uint32_t elapsed_s, bool running)
+{
+    if (cc->start_us == 0) {
+        return;             /* never used in this test */
+    }
+    const int64_t now  = esp_timer_get_time();
+    cc->start_us       = now - (int64_t)elapsed_s * 1000000LL;
+    cc->last_sample_us = now;
+    cc->last_current_a = 0.0f;
+    cc->last_power_w   = 0.0f;
+    cc->running        = running;
+}
+
+/* Takes up the run in s_run_blob, in its phase. */
+static bool restore_take(uint8_t slot, const bts_channel_state_t *ch, bool powered)
+{
+    slot_ctx_t       *c = &s_slot[slot];
+    const run_blob_t *b = &s_run_blob;
+
+    if (test_engine_resolve(slot, &b->config, &c->profile) != ESP_OK) {
+        return false;       /* names a custom model since deleted */
+    }
+    c->config              = b->config;
+    c->configured          = true;
+    c->result              = b->result;
+    c->result_saved        = false;
+    c->fault               = SLOT_FAULT_NONE;
+    c->direct_charge       = b->direct_charge;
+    c->recharge_target_mah = b->recharge_target_mah;
+    c->discharge_cc        = b->discharge_cc;
+    c->charge_cc           = b->charge_cc;
+    c->paused_since_us     = 0;
+
+    /* What the unit counted since the checkpoint. A total below the saved one
+     * belongs to some other run, and is not credited. */
+    const bool  chg   = phase_charges(b->phase, b->direct_charge);
+    const float mah   = (chg ? ch->charge_mah     : ch->discharge_mah)     - b->bts_mah;
+    const float mwh   = (chg ? ch->charge_mwh     : ch->discharge_mwh)     - b->bts_mwh;
+    const float secs  = (chg ? ch->charge_seconds : ch->discharge_seconds) - b->bts_s;
+    const bool  count = powered && mah >= 0.0f && mwh >= 0.0f && secs >= 0.0f;
+    const uint32_t extra_s = count ? (uint32_t)secs : 0;
+
+    const int64_t now = esp_timer_get_time();
+    enter_state(slot, b->phase);
+    c->state_entered_us = now - (int64_t)(b->phase_s + extra_s) * 1000000LL;
+    c->test_started_us  = now - (int64_t)(b->test_s + extra_s) * 1000000LL;
+
+    coulomb_counter_t *cc = chg ? &c->charge_cc : &c->discharge_cc;
+    const bool integrates = powered && b->phase != SLOT_STATE_DIRECT;
+    if (integrates && cc->start_us == 0) {
+        coulomb_reset(cc);
+    }
+    if (integrates && count) {
+        cc->mah += (double)mah;
+        cc->mwh += (double)mwh;
+    }
+    restore_counter(&c->discharge_cc, b->discharge_s + (chg ? 0 : extra_s),
+                    integrates && !chg);
+    restore_counter(&c->charge_cc, b->charge_s + (chg ? extra_s : 0),
+                    integrates && chg);
+
+    if (powered) {
+        c->power_started  = true;
+        c->start_retried  = true;
+        c->start_mode     = chg ? BTS_MODE_RUN_CHARGE : BTS_MODE_RUN_DISCHARGE;
+        c->mode_issued_us = now;
+    }
+
+    ESP_LOGW(TAG, "slot %u: %s taken up after a restart, %lu s into the test, "
+                  "%.0f mAh counted meanwhile", slot, slot_state_name(b->phase),
+             (unsigned long)test_elapsed_s(c), count ? mah : 0.0f);
+
+    /*
+     * Counted in flash, and zeroed by the next periodic checkpoint: a run that
+     * keeps being restored without ever lasting that long is part of a reset
+     * loop, and is let go.
+     */
+    s_run_blob.tries++;
+    (void)run_store(slot, &s_run_blob);
+    c->ckpt_saved = true;
+    c->ckpt_state = c->state;
+    c->ckpt_power = powered;
+    c->ckpt_us    = now;
+    return true;
+}
+
+/* True while the slot is still waiting to be decided. */
+static bool tick_restore(uint8_t slot, const bts_channel_state_t *ch)
+{
+    slot_ctx_t *c = &s_slot[slot];
+    const char *why;
+    slot_state_t drop_to = SLOT_STATE_ABORTED;
+
+    if (!ch->valid) {
+        if (seconds_since(c->state_entered_us) < RESTORE_WAIT_S) {
+            return true;
+        }
+        why = "the unit did not answer";
+        goto drop;
+    }
+    if (!run_load(slot, &s_run_blob)) {
+        why = "checkpoint unreadable";
+        drop_to = SLOT_STATE_IDLE;
+        goto drop;
+    }
+    if (s_run_blob.tries >= RESTORE_MAX_TRIES) {
+        why = "restarting over and over";
+        goto drop;
+    }
+
+    const run_blob_t *b = &s_run_blob;
+    const uint32_t st = ch->status_bits;
+    const bool chg    = phase_charges(b->phase, b->direct_charge);
+
+    /* A held slot keeps RUNNING set, so this covers a pause; the next tick
+     * parks it with this phase to go back to. */
+    if (st & BTS_STATUS_RUNNING) {
+        if (!state_is_powered(b->phase) || ((st & BTS_STATUS_CHARGING) != 0) != chg) {
+            why = "the unit is running something else";
+            goto drop;
+        }
+        if (restore_take(slot, ch, true)) {
+            c->restore = false;
+            return false;
+        }
+        why = "its cell profile no longer resolves";
+        goto drop;
+    }
+
+    if (b->powered && (st & BTS_STATUS_ENDED_MASK)) {
+        if (restore_take(slot, ch, true)) {
+            c->restore = false;
+            return false;
+        }
+        why = "its cell profile no longer resolves";
+        goto drop;
+    }
+
+    if (c->new_poll && c->restore_polls < RESTORE_STOPPED_POLLS) {
+        c->restore_polls++;
+    }
+    if (c->restore_polls < RESTORE_STOPPED_POLLS) {
+        return true;
+    }
+
+    if (b->powered) {
+        if (b->phase == SLOT_STATE_DIRECT) {
+            why = "the bare run has stopped";
+            drop_to = SLOT_STATE_IDLE;
+            goto drop;
+        }
+        /* Taken up so the slot shows its profile and serial, then faulted. */
+        if (restore_take(slot, ch, true)) {
+            c->restore = false;
+            fail(slot, SLOT_FAULT_BTS_STOPPED);
+            return true;
+        }
+        why = "its cell profile no longer resolves";
+        goto drop;
+    }
+
+    /* Nothing was driving the cell, so nothing proves it is the same one but
+     * its voltage. After a discharge it recovers upwards, by up to a volt. */
+    {
+        const float dv = ch->sense_voltage_v - b->cell_v;
+        const float up = (b->phase == SLOT_STATE_DISCHARGE_REST) ? 1.0f
+                                                                 : RESTORE_CELL_TOL_V;
+        if (dv < -RESTORE_CELL_TOL_V || dv > up) {
+            ESP_LOGW(TAG, "slot %u: %.3f V, was %.3f V", slot,
+                     ch->sense_voltage_v, b->cell_v);
+            why = "the cell was changed";
+            goto drop;
+        }
+    }
+    if (restore_take(slot, ch, false)) {
+        c->restore = false;
+        return false;
+    }
+    why = "its cell profile no longer resolves";
+
+drop:
+    ESP_LOGW(TAG, "slot %u: saved run dropped - %s", slot, why);
+    bts_link_stop_channel(slot);
+    run_forget(slot);
+    c->test_started_us = 0;
+    enter_state(slot, drop_to);
+    return true;
+}
+
 static void tick_slot(uint8_t slot, const bts_snapshot_t *snap)
 {
     slot_ctx_t                *c  = &s_slot[slot];
     const bts_channel_state_t *ch = &snap->channel[slot];
+
+    c->new_poll     = snap->unit.last_poll_us != c->seen_poll_us;
+    c->seen_poll_us = snap->unit.last_poll_us;
+
+    if (c->restore && tick_restore(slot, ch)) {
+        return;
+    }
 
     /*
      * A paused slot outranks everything below, including the safety checks:
@@ -1030,9 +1510,29 @@ static void tick_slot(uint8_t slot, const bts_snapshot_t *snap)
 
     const slot_fault_t f = check_safety(slot, snap);
     if (f != SLOT_FAULT_NONE) {
-        fail(slot, f);
+        if (f != c->pending_fault) {
+            c->pending_fault = f;
+            c->fault_polls   = 0;
+        }
+        if (c->new_poll) {
+            c->fault_polls++;
+        }
+        /* These three have already been held, or cannot be a bad sample. */
+        const bool settled = (f == SLOT_FAULT_BTS_OFFLINE ||
+                              f == SLOT_FAULT_UNIT_STATE ||
+                              f == SLOT_FAULT_TIMEOUT);
+        if (settled || c->fault_polls >= FAULT_POLLS) {
+            fail(slot, f);
+        }
+        /*
+         * Return either way. While a fault is being confirmed the phase must
+         * not advance: a tripped slot also reads stopped, and the phase would
+         * take that for a normal end.
+         */
         return;
     }
+    c->pending_fault = SLOT_FAULT_NONE;
+    c->fault_polls   = 0;
 
     if (state_is_powered(c->state)) {
         retry_unstarted(slot, ch);
@@ -1167,12 +1667,20 @@ void test_engine_get_status(uint8_t slot, slot_status_t *out)
     if (slot >= SLOT_COUNT || out == NULL) {
         return;
     }
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+    const bool fresh = (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) == pdTRUE);
+    if (fresh) {
         fill_status_locked(slot, NULL, out);
         xSemaphoreGive(s_lock);
-    } else {
-        memset(out, 0, sizeof(*out));
     }
+
+    /* Never the reverse order: s_lock is always released before this. */
+    xSemaphoreTake(s_last_status_lock, portMAX_DELAY);
+    if (fresh) {
+        s_last_status[slot] = *out;
+    } else {
+        *out = s_last_status[slot];
+    }
+    xSemaphoreGive(s_last_status_lock);
 }
 
 esp_err_t test_engine_get_result(uint8_t slot, slot_result_t *out)
@@ -1216,6 +1724,7 @@ static void engine_task(void *arg)
         if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) == pdTRUE) {
             for (uint8_t slot = 0; slot < SLOT_COUNT; slot++) {
                 tick_slot(slot, &snap);
+                run_checkpoint(slot, &snap.channel[slot]);
                 if (s_slot[slot].changed) {
                     s_slot[slot].changed = false;
                     fill_status_locked(slot, &snap, &pending[slot]);
@@ -1333,6 +1842,9 @@ static esp_err_t configure_slot(uint8_t slot, const slot_config_t *config, bool 
 
 esp_err_t test_engine_configure(uint8_t slot, const slot_config_t *config)
 {
+    if (slot < SLOT_COUNT && s_slot[slot].restore) {
+        return ESP_ERR_INVALID_STATE;   /* a saved run is about to claim it */
+    }
     return configure_slot(slot, config, true);
 }
 
@@ -1537,7 +2049,7 @@ esp_err_t test_engine_start(uint8_t slot)
     slot_ctx_t *c = &s_slot[slot];
     esp_err_t err = ESP_OK;
 
-    if (!c->configured) {
+    if (!c->configured || c->restore) {
         err = ESP_ERR_INVALID_STATE;
     } else if (c->state != SLOT_STATE_IDLE && c->state != SLOT_STATE_COMPLETE &&
                c->state != SLOT_STATE_ABORTED) {
@@ -1585,6 +2097,9 @@ esp_err_t test_engine_abort(uint8_t slot)
     coulomb_stop(&c->discharge_cc);
     coulomb_stop(&c->charge_cc);
     c->paused_since_us = 0;
+    /* The next tick erases the checkpoint. Not here: this is the e-stop path,
+     * and a flash write per slot would delay the stops still to be sent. */
+    c->restore = false;
 
     if (c->state == SLOT_STATE_DIRECT) {
         /* Stopping a bare run is the normal way to end it, not an abort. */
@@ -1806,7 +2321,7 @@ esp_err_t test_engine_run_direct(uint8_t slot, bool charge)
     slot_ctx_t *c = &s_slot[slot];
     esp_err_t err = ESP_OK;
 
-    if (!c->configured) {
+    if (!c->configured || c->restore) {
         err = ESP_ERR_INVALID_STATE;
     } else if (c->state != SLOT_STATE_IDLE && c->state != SLOT_STATE_COMPLETE &&
                c->state != SLOT_STATE_ABORTED) {
@@ -1903,6 +2418,9 @@ void test_engine_set_change_callback(slot_change_cb_t cb)
  * unit deliberately preserved - which is exactly what a restored slot is
  * for. Leave it alone and let the first tick park it in BTS_PAUSED.
  *
+ * The other exception is a slot with a saved run, which tick_restore() decides
+ * - see "Run persistence".
+ *
  * Deciding that needs one good poll, and bts_link_init() only starts the
  * poll task, so wait briefly for it. A unit that never answers falls through
  * and every slot is stopped - the safe direction, and a stop aimed at an
@@ -1924,6 +2442,10 @@ static void stop_unheld_channels(void)
     }
 
     for (uint8_t slot = 0; slot < SLOT_COUNT; slot++) {
+        if (s_slot[slot].restore) {
+            ESP_LOGW(TAG, "slot %u has a saved run - left as it is", slot);
+            continue;
+        }
         if (snap.channel[slot].valid && snap.channel[slot].paused) {
             ESP_LOGW(TAG, "slot %u came up PAUSED%s - left held, "
                           "awaiting an operator resume", slot,
@@ -1937,7 +2459,8 @@ static void stop_unheld_channels(void)
 esp_err_t test_engine_init(void)
 {
     s_lock = xSemaphoreCreateMutex();
-    if (s_lock == NULL) {
+    s_last_status_lock = xSemaphoreCreateMutex();
+    if (s_lock == NULL || s_last_status_lock == NULL) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -1952,6 +2475,11 @@ esp_err_t test_engine_init(void)
             s_slot[slot].result.valid = false;
         } else {
             s_slot[slot].result_saved = true;
+        }
+        if (run_load(slot, &s_run_blob)) {
+            s_slot[slot].restore          = true;
+            s_slot[slot].ckpt_saved       = true;
+            s_slot[slot].state_entered_us = esp_timer_get_time();
         }
     }
 

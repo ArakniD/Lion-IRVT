@@ -26,12 +26,10 @@
  *
  * WHY THE ENGINE TERMINATES THE DISCHARGE
  * ---------------------------------------
- * The BTS does not signal end-of-test on its own. status[].finished is
- * declared and published in the status bitfield but never set by any code
- * path on either C2000 core (only read, in publishStatusToCpu2()). So the
- * engine watches cell voltage against the cutoff itself and issues the stop.
- * If a future BTS build starts asserting BTS_STATUS_FINISHED, the engine
- * honours it as an additional termination condition.
+ * It is one of two that do. The BTS ends a run at the same cutoff and sets
+ * BTS_STATUS_FINISHED, and the engine watches the cell voltage itself as well,
+ * so a phase ends on whichever sees it first. A slot that reads stopped WITHOUT
+ * that bit has not finished: that is SLOT_FAULT_BTS_STOPPED.
  *
  * SLOTS THE BTS IS HOLDING
  * ------------------------
@@ -41,6 +39,12 @@
  * fault nor an idle slot the engine may reuse. Nothing auto-resumes - the
  * cell may have been swapped while the unit was off - and a start or a
  * reconfigure is refused until an operator resumes or aborts it.
+ *
+ * A RESTART OF THIS BOARD
+ * -----------------------
+ * Does not end a test. Every run is checkpointed to flash, and at boot a slot
+ * the unit is still driving is taken up in the phase it was in, with what the
+ * unit counted meanwhile. See "Run persistence" in test_engine.c.
  *
  * SAFETY
  * ------
@@ -125,6 +129,12 @@ typedef enum {
      * number on the wire.
      */
     SLOT_FAULT_DISCONNECT,
+    /*
+     * The unit shows the slot stopped without having ended the run: it refused
+     * the start, something else stopped it, or the slot was found stopped after
+     * this board restarted. Appended.
+     */
+    SLOT_FAULT_BTS_STOPPED,
     SLOT_FAULT_COUNT,
 } slot_fault_t;
 

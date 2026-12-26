@@ -11,6 +11,12 @@
  *   AT+C<n>PAUSE          pause slot n (0-7) -> "OK"
  *   AT+C<n>RESUME         resume slot n      -> "OK"
  *
+ * This proxy only - the test sequence lives here, not in the unit:
+ *
+ *   AT+T<n>START          start slot n's test from its saved profile -> "OK"
+ *   AT+T<n>ABORT          stop slot n and end its test -> "OK"
+ *   AT+T<n>?              where the test is -> "+T<n>=<state>,..." then "OK"
+ *
  * Every response line ends "\r\n". Errors are a single line beginning
  * "ERROR: ", with the same four texts the unit emits:
  *
@@ -55,6 +61,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "test_engine.h"
 
 #define AT_UART_NUM         UART_NUM_0
 #define AT_UART_BAUD        115200
@@ -208,6 +215,56 @@ static bool at_try_slot_command(const char *name)
 }
 
 /*
+ * AT+T<n>START / AT+T<n>ABORT, and AT+T<n>? when `query` is set.
+ *
+ * The same calls the panel, BLE and HTTP make, so a sequence can be run and
+ * followed over the cable with no radio. Returns true if the command was
+ * recognised and handled.
+ */
+static bool at_try_test_command(const char *name, bool query)
+{
+    if (name[0] != 'T' || name[1] < '0' || name[1] > '7') {
+        return false;
+    }
+
+    const uint8_t slot = (uint8_t)(name[1] - '0');
+
+    if (query) {
+        static slot_status_t st;        /* too large for this stack */
+        char line[128];
+
+        if (name[2] != '\0') {
+            return false;
+        }
+        test_engine_get_status(slot, &st);
+        snprintf(line, sizeof(line),
+                 "+T%u=%s,fault:%s,test_s:%lu,phase_s:%lu,mah:%.1f,result_mah:%.1f",
+                 slot, slot_state_name(st.state), slot_fault_name(st.fault),
+                 (unsigned long)st.elapsed_s, (unsigned long)st.state_elapsed_s,
+                 st.live_mah, st.last_result.discharge_mah);
+        at_respond(line);
+        at_respond("OK");
+        return true;
+    }
+
+    esp_err_t err;
+    if (strcmp(&name[2], "START") == 0) {
+        err = test_engine_start(slot);
+    } else if (strcmp(&name[2], "ABORT") == 0) {
+        err = test_engine_abort(slot);
+        if (err == ESP_OK) {
+            /* An aborted or faulted slot refuses a start until cleared. */
+            err = test_engine_clear_fault(slot);
+        }
+    } else {
+        return false;
+    }
+
+    at_respond(err == ESP_OK ? "OK" : "ERROR: Refused");
+    return true;
+}
+
+/*
  * Handle one complete line. `line` is NUL terminated and has had its
  * terminator stripped.
  */
@@ -234,7 +291,7 @@ static void at_handle_line(char *line)
     }
 
     if (value_str == NULL && query == NULL) {
-        if (at_try_slot_command(cmd)) {
+        if (at_try_slot_command(cmd) || at_try_test_command(cmd, false)) {
             return;
         }
         at_respond("ERROR: Invalid command");
@@ -249,6 +306,10 @@ static void at_handle_line(char *line)
     if ((query != NULL) && (strcmp(cmd, "SYSINFO") == 0)) {
         at_report_sysinfo();
         at_respond("OK");
+        return;
+    }
+
+    if ((query != NULL) && (value_str == NULL) && at_try_test_command(cmd, true)) {
         return;
     }
 

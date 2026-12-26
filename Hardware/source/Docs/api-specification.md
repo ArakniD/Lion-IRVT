@@ -181,7 +181,7 @@ Each element of `slots`:
 |---|---|---|
 | `slot` | 0–7 | Slot index |
 | `state` | string | `IDLE`, `CHECK_REST`, `CHARGE`, `REST`, `DISCHARGE`, `DISCHARGE_REST`, `RECHARGE`, `COMPLETE`, `FAULT`, `ABORTED`, `BTS_PAUSED`, `DIRECT`. `DIRECT` is a bare charge or discharge started from the front panel, supervised but with no test sequence |
-| `fault` | string | `NONE`, `OVER_TEMP`, `UNDER_TEMP`, `OVER_CURRENT`, `CMPSS_TRIP`, `GPIO_TRIP`, `TIMEOUT`, `BTS_OFFLINE`, `UNIT_STATE`, `NO_CELL`, `CELL_REVERSED`, `COMMS`, `OVER_VOLTAGE`, `DISCONNECT` |
+| `fault` | string | `NONE`, `OVER_TEMP`, `UNDER_TEMP`, `OVER_CURRENT`, `CMPSS_TRIP`, `GPIO_TRIP`, `TIMEOUT`, `BTS_OFFLINE`, `UNIT_STATE`, `NO_CELL`, `CELL_REVERSED`, `COMMS`, `OVER_VOLTAGE`, `DISCONNECT`, `BTS_STOPPED` (the unit stopped the slot without ending the run) |
 | `configured` | bool | A cell profile has been applied |
 | `voltage_v` | float, 3 dp | Cell volts, **16-bit ADS131M08** (register `eChX_SenseVoltage`) |
 | `current_a` | float, 3 dp | Cell amps, same path (`eChX_SenseCurrent`). Negative = discharge |
@@ -253,11 +253,22 @@ not as an HTTP error.
 
 | Value | Meaning |
 |---|---|
-| 0 | `INPUT_LOW_CHARGE_DISABLED` — input below `eChargeDisableV` (default 9.0 V). **No slot will start.** |
-| 1 | `INPUT_LOW_CHARGE_RESTRICTED` — below `eChargeRestrictV` (default 10.0 V); charge refused |
+| 0 | `INPUT_LOW_CHARGE_DISABLED` — input below `eChargeDisableV` (default 12.8 V). **No slot will start.** |
+| 1 | `INPUT_LOW_CHARGE_RESTRICTED` — at or below `eChargeRestrictV` (default 13.0 V); charging slots run at reduced current |
 | 2 | `INPUT_OK` |
-| 3 | `INPUT_HIGH_DISCHARGE_RESTRICTED` — above `eDischargeRestrictV` (default 15.0 V); discharge refused |
-| 4 | `INPUT_HIGH_DISCHARGE_DISABLED` — above `eDischargeDisableV` (default 16.0 V) |
+| 3 | `INPUT_HIGH_DISCHARGE_RESTRICTED` — at or above `eDischargeRestrictV` (default 16.4 V); discharging slots run at reduced current |
+| 4 | `INPUT_HIGH_DISCHARGE_DISABLED` — above `eDischargeDisableV` (default 16.8 V); discharging slots are stopped |
+
+**Near a restrict limit the unit folds back; it does not stop.** Discharging
+slots push energy onto the input bus. As the bus comes within 0.1 V of
+`eDischargeRestrictV`, every discharging slot gives up the same share of its
+current and the bus is held there. Charging slots do the same at
+`eChargeRestrictV`. The affected slots set status bit 22, `BUS_LIMITED`. Only
+the *disable* limits stop a slot or refuse a start. Before 2026-12-26 the
+restrict limits stopped every slot at once, with no fault bit.
+
+The defaults suit the 48P4S lithium-ion bank on the bench's input. All four are
+stored in F-RAM about when they are written, as long as they are in order.
 
 #### 1.3.2 `bts_accumulators_live`
 
@@ -1275,7 +1286,9 @@ to the host as a `float32`.
 | 16 | — | **Unused. Reads a constant 0** — see below | no |
 | 17 | `WD_TRIPPED` | Paused *by the host watchdog* — the link died mid-run | **yes — new in v2** |
 | 18 | `RESTORED` | Paused *by a FRAM boot restore* — the unit reset mid-run | **yes — new in v2** |
-| 19–23 | — | Reserved and free | — |
+| 19–21 | `BALANCING`, `READY`, `SOFT_START` | Pre-charge balance sequence | yes |
+| 22 | `BUS_LIMITED` | Running below its set current to hold the input bus in its window. Not a fault | yes |
+| 23 | — | Reserved and free | — |
 | 24–31 | — | **Unusable** — see below | — |
 
 > ### Bit 16 is not END. Read bit 2.
@@ -1427,7 +1440,7 @@ The only register that causes an action rather than storing a value.
 > starts a discharge rather than doing nothing.
 >
 > `modeCallback()` also **refuses the command outright** if the DC input
-> voltage is outside the charge/discharge restrict window, leaving the
+> voltage is past `eChargeDisableV` / `eDischargeDisableV`, leaving the
 > channel stopped with no error anywhere. Always read the status register
 > back.
 >
@@ -1651,10 +1664,10 @@ block at risk.
 
 | Address | Name | Access | Units | Meaning |
 |---|---|---|---|---|
-| 960 | `eChargeDisableV` | **RW** | V | Below this, no slot will start at all. Default 9.0 |
-| 964 | `eChargeRestrictV` | **RW** | V | Below this, charge is refused. Default 10.0 |
-| 968 | `eDischargeRestrictV` | **RW** | V | Above this, discharge is refused. Default 15.0 |
-| 972 | `eDischargeDisableV` | **RW** | V | Above this, discharge is disabled. Default 16.0 |
+| 960 | `eChargeDisableV` | **RW** | V | Below this, no slot will start at all. Default 12.8 |
+| 964 | `eChargeRestrictV` | **RW** | V | Charge current is folded back to hold the input above this. Default 13.0 |
+| 968 | `eDischargeRestrictV` | **RW** | V | Discharge current is folded back to hold the input below this. Default 16.4 |
+| 972 | `eDischargeDisableV` | **RW** | V | Above this, discharge is disabled. Default 16.8 |
 | 976 | `eCalibrationMode` | **RW** | command | Writing exactly `2.0f` triggers a deferred F-RAM save of the whole calibration image. **No acknowledgement**, and the register is never cleared. Decoded with no tolerance — `1.9999f` does nothing |
 | 980 | `eUnitState` | RO | enum | `UnitState`, 0–4. See §1.3.1 |
 | 984 | `eInputVoltage` | RO | V | DC input bus voltage |

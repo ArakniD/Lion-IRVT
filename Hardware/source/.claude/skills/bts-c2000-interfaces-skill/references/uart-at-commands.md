@@ -219,7 +219,7 @@ says the command parsed.
   Write `CALARG` **before** `CALCMD`.
 - A mode write goes to `modeCallback()` on CPU1, which **refuses it outright**
   if the slot is strap-disabled, is a group follower, or the DC input voltage
-  is outside the charge/discharge restrict window. The channel is left stopped
+  is past the charge/discharge disable limits. The channel is left stopped
   and nothing is reported. Always read `C0S` back.
 
 ---

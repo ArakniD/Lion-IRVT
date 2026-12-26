@@ -41,12 +41,14 @@ __interrupt void adcCellVoltageISR(void);
 // Local helpers
 //
 static void updateInputVoltage(void);
+static void serviceBusFoldback(void);
 static void checkGroupIntegrity(void);
 static void publishStatusToCpu2(void);
 static void serviceTermination(void);
 static void serviceSeedRefresh(void);
 static void serviceSoftStop(void);
 static void serviceSoftStart(void);
+static void serviceTripStorm(void);
 static void slotSoftStartArm(uint16_t ch);
 static void slotFinish(uint16_t ch);
 static void slotStop(uint16_t ch);
@@ -168,6 +170,7 @@ void C3(void);  //state C3
 #endif
 
 static bool tryBootCpu2(uint32_t timeoutUs);
+static void resetCpu2BootState(void);
 #endif
 
 // Global unit state
@@ -185,6 +188,35 @@ volatile UnitState unitState = eInputOK;
 // the guard is running on a substituted 0 V rather than a live measurement.
 //
 volatile uint32_t adcbEocTimeouts = 0;
+
+//
+// The filtered input bus voltage, as measured by updateInputVoltage().
+//
+// CPU1 USES THIS, NOT registers[eInputVoltage]. That register is CPU2's
+// mirror of this same value: up to 125 ms old, frozen if CPU2 stops, and until
+// 2026-12-26 able to hold garbage (see mirrorCpu1Status() in com_cpu2.c). The
+// guard that stops slots on it must not depend on the comms core.
+//
+static float32_t busVoltage_V = (float32_t)0.0;
+
+//
+// Trip-interrupt storm guard - see epwmTripISR() and serviceTripStorm().
+//
+//   tripIsrCount   entries handled for a slot since the last 3 ms A1 pass
+//   tripIrqMasked  1 while the slot's trip INTERRUPT is masked by the guard.
+//                  The trip ACTION is never masked: the gates stay latched low
+//                  in hardware whatever this says.
+//
+#define BTS_TRIP_STORM_LIMIT  16U
+static volatile uint16_t tripIsrCount[NUM_CHANNELS];
+static volatile uint16_t tripIrqMasked[NUM_CHANNELS];
+volatile uint32_t BTS_dbgTripStorms = 0UL;      // times the guard masked a slot
+
+//
+// 1 while the hardware trips are armed - see serviceTripArming(). At file
+// scope so main() can clear it; a function static could not be.
+//
+static uint16_t tripsArmed = 0U;
 
 //
 //=============================================================================
@@ -582,6 +614,63 @@ static void slotReady(uint16_t ch)
 #define BTS_SOFT_STOP_STOP         2U        // end as STOP  (slotStop)
 
 static uint16_t softStopElapsed[NUM_CHANNELS];
+
+//
+// ==================== Input-bus foldback ====================
+//
+// A discharge puts the cell's energy onto the input bus and a charge takes it
+// off, so eight slots together move the bus. Near the edge of its window the
+// slots pushing it that way all give up the same share of their current, and
+// the bus is held BTS_BUS_FOLD_MARGIN_V inside the restrict limit. A test then
+// runs slower instead of ending.
+//
+// The scale is adjusted by RATIO, not by a fixed amount, so the loop gain
+// depends on how far the bus has to be moved rather than on how strong the
+// supply is: a stiff supply and a weak one settle alike.
+//
+// busFoldState[] is the loop's own scale. What the references see is
+// BTS_busFold_pu[], the same thing except at the floor.
+//
+static float32_t busFoldState[2];
+
+static float32_t busFoldStep(uint16_t dir, float32_t room, uint16_t pastLimit)
+{
+    float32_t step = (float32_t)1.0 + (room * ((pastLimit != 0U)
+                                               ? BTS_BUS_FOLD_GAIN_FAST
+                                               : BTS_BUS_FOLD_GAIN));
+
+    if (step > BTS_BUS_FOLD_STEP_UP) {
+        step = BTS_BUS_FOLD_STEP_UP;
+    } else if (step < BTS_BUS_FOLD_STEP_DOWN) {
+        step = BTS_BUS_FOLD_STEP_DOWN;
+    }
+
+    busFoldState[dir] *= step;
+    if (busFoldState[dir] > (float32_t)1.0) {
+        busFoldState[dir] = (float32_t)1.0;
+    } else if (busFoldState[dir] <= BTS_BUS_FOLD_FLOOR) {
+        busFoldState[dir] = BTS_BUS_FOLD_FLOOR;
+        if (pastLimit != 0U) {
+            return (float32_t)0.0;
+        }
+    }
+    return busFoldState[dir];
+}
+
+//
+// Called from C1() straight after updateInputVoltage().
+//
+static void serviceBusFoldback(void)
+{
+    float32_t high = registers[BTS_REG_IDX(eDischargeRestrictV)];
+    float32_t low  = registers[BTS_REG_IDX(eChargeRestrictV)];
+    float32_t v    = busVoltage_V;
+
+    BTS_busFold_pu[0] = busFoldStep(0U, (high - BTS_BUS_FOLD_MARGIN_V) - v,
+                                    (v >= high) ? 1U : 0U);
+    BTS_busFold_pu[1] = busFoldStep(1U, v - (low + BTS_BUS_FOLD_MARGIN_V),
+                                    (v <= low) ? 1U : 0U);
+}
 
 //
 // ==================== Soft start ====================
@@ -1854,6 +1943,42 @@ void main(void)
     cpu1Status.tripStatus = 0UL;
 
     //
+    // Set here, not left to their initialisers: the project links with
+    // --ram_model, so a boot from flash never loads .data. A power-up finds
+    // zeros; a WARM RESET finds whatever the last run left, and for two of
+    // these that is not a cosmetic difference:
+    //
+    //   tripsArmed     stale 1 matches the first running slot's request, so
+    //                  serviceTripArming() returns early and the comparators
+    //                  are NEVER armed - no hardware over-current trip.
+    //   cpu2BootState  stale "already booted" means CPU2 is never started and
+    //                  the host link stays dead until a power cycle. Seen on
+    //                  hardware 2026-12-26.
+    //
+    // calSlot came up as 0 - "slot 1 selected" - instead of NONE.
+    //
+    {
+        uint16_t ch;
+        for (ch = 0U; ch < NUM_CHANNELS; ch++) {
+            tripIsrCount[ch]  = 0U;
+            tripIrqMasked[ch] = 0U;
+            BTS_dbgSwTrips[ch]   = 0UL;
+            BTS_dbgSwTripRaw[ch] = 0;
+        }
+        busVoltage_V  = (float32_t)0.0;
+        BTS_busFold_pu[0] = (float32_t)1.0;
+        BTS_busFold_pu[1] = (float32_t)1.0;
+        busFoldState[0]   = (float32_t)1.0;
+        busFoldState[1]   = (float32_t)1.0;
+        calSlot       = BTS_CAL_SLOT_NONE;
+        calStatusBits = 0U;
+        tripsArmed    = 0U;
+    }
+#ifdef _STANDALONE
+    resetCpu2BootState();
+#endif
+
+    //
     // Start the register-write ring empty from CPU1's side: whatever CPU2 has
     // already queued is from before this boot - or from a previous image -
     // and acting on it now would replay stale host writes. CPU2 resets head
@@ -2025,6 +2150,10 @@ static void publishStatusToCpu2(void)
         bitset |= (status[ch].balancing & 0x1) << BTS_STATUS_BALANCING;
         bitset |= (status[ch].ready & 0x1) << BTS_STATUS_READY;
         bitset |= (status[ch].softStart & 0x1) << BTS_STATUS_SOFT_START;
+        if ((slotIsRunning(ch) != 0U) &&
+            (BTS_busFold_pu[status[ch].charging ? 1U : 0U] < (float32_t)1.0)) {
+            bitset |= 1UL << BTS_STATUS_BUS_LIMITED;
+        }
         bitset |= (status[ch].wdTripped & 0x1) << BTS_STATUS_WD_TRIPPED;
         bitset |= (status[ch].restored & 0x1) << BTS_STATUS_RESTORED;
         cpu1Status.statusBits[ch] = bitset;
@@ -2172,6 +2301,17 @@ static uint32_t          cpu2BootAttempts = 0UL;
 //
 #define BTS_CPU2_ACK_WAIT_PASSES   10U
 static uint16_t          cpu2AckWait = 0U;
+
+//
+// Called from main() before the first attempt. See the note there on why the
+// initialisers above cannot be relied on.
+//
+static void resetCpu2BootState(void)
+{
+    cpu2BootState    = eCpu2BootPending;
+    cpu2BootAttempts = 0UL;
+    cpu2AckWait      = 0U;
+}
 
 //
 // True once CPU2's ROM has acknowledged a boot command.
@@ -2339,7 +2479,7 @@ static bool tryBootCpu2(uint32_t timeoutUs)
 //
 static void BTS_seedConverterDuty(uint16_t ch)
 {
-    float32_t vin  = registers[BTS_REG_IDX(eInputVoltage)];
+    float32_t vin  = busVoltage_V;
     float32_t vout = BTS_measValues[ch].Vsense_V;
     float32_t duty;
 
@@ -2408,7 +2548,7 @@ void modeCallback(float value, uint16_t channel)
         //
         // Returning here is also the mode-write half of the input-voltage
         // exemption: a slot entering calibration must not be measured
-        // against eChargeRestrictV / eDischargeRestrictV below. The 10 Hz
+        // against eChargeDisableV / eDischargeDisableV below. The 10 Hz
         // half lives in C1().
         //
         //
@@ -2552,16 +2692,22 @@ void modeCallback(float value, uint16_t channel)
             calExitAll();
         }
 
-        float chargeRestrictV = registers[BTS_REG_IDX(eChargeRestrictV)];
-        float dischargeRestrictV = registers[BTS_REG_IDX(eDischargeRestrictV)];
+        //
+        // Refused only past the DISABLE limits. Between restrict and disable a
+        // start is accepted and serviceBusFoldback() sets how much current the
+        // bus can take - refusing there lost the start whenever other slots
+        // had the bus near its limit.
+        //
+        float chargeDisableV = registers[BTS_REG_IDX(eChargeDisableV)];
+        float dischargeDisableV = registers[BTS_REG_IDX(eDischargeDisableV)];
 
-        float inputV = registers[BTS_REG_IDX(eInputVoltage)];
-        if ((mode & BTS_MODE_CHARGE) && (inputV <= chargeRestrictV)) {
+        float inputV = busVoltage_V;
+        if ((mode & BTS_MODE_CHARGE) && (inputV <= chargeDisableV)) {
             slotStop(channel);
             updateStatusRegisters();
             return;
         }
-        if (!(mode & BTS_MODE_CHARGE) && (inputV >= dischargeRestrictV)) {
+        if (!(mode & BTS_MODE_CHARGE) && (inputV >= dischargeDisableV)) {
             slotStop(channel);
             updateStatusRegisters();
             return;
@@ -3126,6 +3272,7 @@ void A1(void)
     //
     serviceSoftStop();
     serviceSoftStart();
+    serviceTripStorm();
 
     //
     // Execute task A2 the next time CpuTimer0 decrements to 0
@@ -3236,7 +3383,6 @@ void B3(void)
 //
 static void serviceTripArming(void)
 {
-    static uint16_t tripsArmed = 0U;
     uint16_t        wantArmed  = 0U;
     uint16_t        ch;
 
@@ -3258,6 +3404,42 @@ static void serviceTripArming(void)
 
     BTS_HAL_armTripZones(wantArmed != 0U);
     tripsArmed = wantArmed;
+
+    //
+    // Both edges rewrite every slot's interrupt enable, so nothing is masked
+    // by the storm guard any more.
+    //
+    for (ch = 0U; ch < NUM_CHANNELS; ch++) {
+        tripIrqMasked[ch] = 0U;
+    }
+}
+
+//
+// Trip-interrupt storm guard, background half. Runs every 3 ms from A1.
+//
+// Clears the per-slot entry counts, so only a slot that interrupts
+// BTS_TRIP_STORM_LIMIT times inside one pass is masked. That also covers the
+// worst case by itself: a source held asserted re-enters the ISR at once, this
+// task never runs, and the count climbs straight to the limit.
+//
+// A masked slot gets its interrupt back when its stage is next enabled, so a
+// slot that runs always reports its trips. If the source is still asserted the
+// ISR fires, stops the slot as over-current, and the guard masks it again.
+//
+static void serviceTripStorm(void)
+{
+    uint16_t ch;
+
+    for (ch = 0U; ch < NUM_CHANNELS; ch++) {
+        tripIsrCount[ch] = 0U;
+
+        if ((tripIrqMasked[ch] != 0U) && (BTS_userInputs[ch].enable_logic != 0U)) {
+            tripIrqMasked[ch] = 0U;
+            EPWM_enableTripZoneInterrupt(EPWM1_BASE +
+                                         (uint32_t)ch * (EPWM2_BASE - EPWM1_BASE),
+                                         EPWM_TZ_INTERRUPT_DCAEVT1);
+        }
+    }
 }
 
 void C1(void)
@@ -3298,10 +3480,18 @@ void C1(void)
     //
 
     updateInputVoltage();
+    serviceBusFoldback();
 
-    float chargeRestrictV = registers[BTS_REG_IDX(eChargeRestrictV)];
-    float dischargeRestrictV = registers[BTS_REG_IDX(eDischargeRestrictV)];
-    float inputV = registers[BTS_REG_IDX(eInputVoltage)];
+    //
+    // Past the DISABLE limits a slot is stopped outright. The restrict limits
+    // are held by the foldback above and stop nothing. They used to: with six
+    // slots discharging at 8 A the bus rose from 14.5 V to 15.0 V, all six
+    // were cut at once with no fault bit, and the ESP32 took that for six
+    // finished tests. Reproduced on hardware 2026-12-26.
+    //
+    float chargeDisableV = registers[BTS_REG_IDX(eChargeDisableV)];
+    float dischargeDisableV = registers[BTS_REG_IDX(eDischargeDisableV)];
+    float inputV = busVoltage_V;
 
     for (uint16_t ch = 0; ch < NUM_CHANNELS; ch++) {
         //
@@ -3314,11 +3504,11 @@ void C1(void)
             continue;
         }
         if (slotIsRunning(ch)) {
-            if (status[ch].charging && inputV <= chargeRestrictV) {
+            if (status[ch].charging && inputV <= chargeDisableV) {
                 slotStop(ch);
                 updateStatusRegisters();
             }
-            if (status[ch].discharging && inputV >= dischargeRestrictV) {
+            if (status[ch].discharging && inputV >= dischargeDisableV) {
                 slotStop(ch);
                 updateStatusRegisters();
             }
@@ -3582,7 +3772,11 @@ static void serviceTermination(void)
         if (status[ch].charging) {
             float32_t iMin = BTS_userInputs[ch].iref_cuttout_A;
 
+            //
+            // A charge held back by the bus is not a charge that has tapered.
+            //
             if ((iMin > (float32_t)0.0) &&
+                (BTS_busFold_pu[1] >= (float32_t)1.0) &&
                 (BTS_ctrlLoopVariables[ch].ctrlMode_logic != 0U) &&
                 (fabsf(BTS_measValues[ch].Isense_A) <= iMin)) {
                 terminate = 1U;
@@ -4139,8 +4333,10 @@ static void updateInputVoltage(void)
 
     //
     // registers[] is CPU2-owned; publish through the CPU1->CPU2 block and
-    // let CPU2 mirror it into eInputVoltage / eUnitState.
+    // let CPU2 mirror it into eInputVoltage / eUnitState. CPU1's own guards
+    // read busVoltage_V directly.
     //
+    busVoltage_V            = busVoltage;
     cpu1Status.inputVoltage = busVoltage;
 
     float chargeDisableV = registers[BTS_REG_IDX(eChargeDisableV)];
@@ -4288,13 +4484,7 @@ static const uint32_t btsSlotCmpssBase[NUM_CHANNELS] = {
 __interrupt void epwmTripISR(void) {
     uint32_t tripBits = cpu1Status.tripStatus;
     uint16_t channel;
-    //
-    // Guards against a permanently-asserted trip source. If a channel keeps
-    // re-entering, its trip interrupt is masked so the background loop can
-    // still run - the trip action itself (PWM forced low) stays latched in
-    // hardware, so the channel remains safe.
-    //
-    static uint16_t reentryCount[NUM_CHANNELS] = {0};
+    uint16_t reported = 0U;
 
     for (channel = 0; channel < NUM_CHANNELS; channel++) {
         uint32_t epwmBase = EPWM1_BASE + (uint32_t)channel * (EPWM2_BASE - EPWM1_BASE);
@@ -4302,6 +4492,29 @@ __interrupt void epwmTripISR(void) {
 
         if ((tzStatus & (EPWM_TZ_FLAG_DCAEVT1 | EPWM_TZ_FLAG_OST)) == 0U) {
             continue;
+        }
+
+        //
+        // STORM GUARD. Trip interrupts are PIE group 2, above the control
+        // loops' DRDY (group 12) and SPI (group 6) interrupts, so a source that
+        // stays asserted re-enters here at once and starves all eight loops and
+        // the background tasks.
+        //
+        // Counted on EVERY path, before anything else. It used to be counted
+        // only at the end of the running-slot path - but that path stops the
+        // slot, so the next entry took the stage-off path below and was never
+        // counted: the guard could not fire at all.
+        //
+        // Masks the INTERRUPT only. The trip ACTION - both outputs forced low -
+        // stays latched in hardware. serviceTripStorm() gives the interrupt
+        // back when the slot next runs.
+        //
+        if (++tripIsrCount[channel] >= BTS_TRIP_STORM_LIMIT) {
+            EPWM_disableTripZoneInterrupt(epwmBase,
+                                          EPWM_TZ_INTERRUPT_OST |
+                                          EPWM_TZ_INTERRUPT_DCAEVT1);
+            tripIrqMasked[channel] = 1U;
+            BTS_dbgTripStorms++;
         }
 
         //
@@ -4335,6 +4548,7 @@ __interrupt void epwmTripISR(void) {
             continue;
         }
 
+        reported = 1U;
         btsLastTrip.count++;
         btsLastTrip.slot        = channel;
         btsLastTrip.compsts     = HWREGH(btsSlotCmpssBase[channel] + CMPSS_O_COMPSTS);
@@ -4420,32 +4634,17 @@ __interrupt void epwmTripISR(void) {
         EPWM_clearTripZoneFlag(epwmBase,
                                EPWM_TZ_FLAG_OST | EPWM_TZ_FLAG_DCAEVT1 |
                                EPWM_TZ_INTERRUPT);
-
-        //
-        // If the source re-asserts immediately the flag will still be set on
-        // the next pass. Mask this channel's trip interrupt after a burst so
-        // a stuck input cannot starve the background loop.
-        //
-        if (EPWM_getTripZoneFlagStatus(epwmBase) &
-            (EPWM_TZ_FLAG_DCAEVT1 | EPWM_TZ_FLAG_OST)) {
-            if (++reentryCount[channel] >= 16U) {
-                //
-                // Masks the INTERRUPT only. The trip ACTION - both outputs
-                // forced low - stays latched in hardware, so the channel is
-                // still safe; this only stops a permanently-asserted source
-                // from starving the background loop.
-                //
-                EPWM_disableTripZoneInterrupt(epwmBase,
-                                              EPWM_TZ_INTERRUPT_OST |
-                                              EPWM_TZ_INTERRUPT_DCAEVT1);
-            }
-        } else {
-            reentryCount[channel] = 0;
-        }
     }
 
-    cpu1Status.tripStatus = tripBits;
-    updateStatusRegisters();
+    //
+    // Publish only when a driving slot tripped. A spurious trip on an idle
+    // stage changes nothing, and a publish here holds the control loops off
+    // for its whole length.
+    //
+    if (reported != 0U) {
+        cpu1Status.tripStatus = tripBits;
+        updateStatusRegisters();
+    }
 
     //
     // The trip-zone interrupts (INT_EPWMx_TZ) are in PIE group 2.

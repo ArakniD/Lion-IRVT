@@ -83,6 +83,9 @@ typedef struct {
     bool     ready;
     bool     soft_start;
     bool     valid;            /* false until the first good read */
+    /* Polls in a row this slot's block failed or read as nonsense. Per slot,
+     * so one bad slot is one slot's problem - see check_safety(). */
+    uint32_t consecutive_errors;
 } bts_channel_state_t;
 
 /* Unit-wide state, refreshed by the poll task. */
@@ -118,8 +121,12 @@ typedef struct {
     uint8_t          slot_enable;
     uint8_t          group_size;
 
-    bool             online;           /* last poll cycle completed */
-    uint32_t         consecutive_errors;
+    /* The unit answered at least one read in the last cycle. NOT "every slot
+     * read back": that made one failing slot take the whole unit offline and
+     * fault every running test. Per-slot health is channel[].valid and
+     * channel[].consecutive_errors. */
+    bool             online;
+    uint32_t         consecutive_errors;  /* cycles in a row with no answer */
     int64_t          last_poll_us;
 } bts_unit_status_t;
 
@@ -228,7 +235,15 @@ esp_err_t bts_link_write_reg(uint16_t reg_addr, float value);
  */
 esp_err_t bts_link_read_block(uint16_t reg_addr, float *out_values, size_t count);
 
-/* Convenience wrappers over the settings block's mode register. */
+/*
+ * Convenience wrappers over the settings block's mode register.
+ *
+ * A STOP IS REMEMBERED UNTIL THE UNIT SHOWS IT. The poll task re-sends a stop
+ * whose write failed, or that left the slot still RUNNING, until the slot
+ * reads stopped or something starts it again. The return value is the first
+ * attempt's, so a caller that must report the outcome (an e-stop) still can;
+ * one that ignores it no longer leaves a slot driving on a lost write.
+ */
 esp_err_t bts_link_set_mode(uint8_t channel, uint32_t mode);
 esp_err_t bts_link_stop_channel(uint8_t channel);
 esp_err_t bts_link_stop_all(void);

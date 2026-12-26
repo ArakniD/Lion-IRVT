@@ -377,6 +377,6 @@ i2c_master_transmit(dev, buf, 6, timeout);
 ```
 
 Read the status register back after any write that commands an action — a
-mode write is refused outright if the DC input voltage is outside the
-charge/discharge restrict window, leaving the channel stopped with no error
+mode write is refused outright if the DC input voltage is past the
+charge/discharge disable limits, leaving the channel stopped with no error
 reported anywhere.

@@ -775,6 +775,7 @@ static const char *fault_text(const slot_status_t *st)
     case SLOT_FAULT_COMMS:         return "Command failed";
     case SLOT_FAULT_OVER_VOLTAGE:  return "Over voltage";
     case SLOT_FAULT_DISCONNECT:    return "Cell disconnect";
+    case SLOT_FAULT_BTS_STOPPED:   return "Unit stopped it";
     default:                       return slot_fault_name(st->fault);
     }
 }

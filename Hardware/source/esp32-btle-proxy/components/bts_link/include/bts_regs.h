@@ -397,6 +397,9 @@ typedef enum {
 #define BTS_STATUS_BALANCING        (1u << 19)
 #define BTS_STATUS_READY            (1u << 20)
 #define BTS_STATUS_SOFT_START       (1u << 21)
+/* Running below its set current: the unit is holding its input bus inside the
+ * window. Not a fault, and it clears by itself. */
+#define BTS_STATUS_BUS_LIMITED      (1u << 22)
 
 /*
  * A normally terminated test is FINISHED, bit 2. That bit was declared but

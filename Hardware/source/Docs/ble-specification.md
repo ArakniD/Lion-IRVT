@@ -179,11 +179,11 @@ discharge at all.
 
 | Value | Name | Effect |
 |---|---|---|
-| 0 | `INPUT_LOW_CHARGE_DISABLED` | Input below `eChargeDisableV` (default 9.0 V). **No slot will start.** |
-| 1 | `INPUT_LOW_CHARGE_RESTRICTED` | Input below `eChargeRestrictV` (default 10.0 V). Charge refused. |
+| 0 | `INPUT_LOW_CHARGE_DISABLED` | Input below `eChargeDisableV` (default 12.8 V). **No slot will start.** |
+| 1 | `INPUT_LOW_CHARGE_RESTRICTED` | Input at or below `eChargeRestrictV` (default 13.0 V). Charging slots run at reduced current. |
 | 2 | `INPUT_OK` | Normal |
-| 3 | `INPUT_HIGH_DISCHARGE_RESTRICTED` | Input above `eDischargeRestrictV` (default 15.0 V). Discharge refused. |
-| 4 | `INPUT_HIGH_DISCHARGE_DISABLED` | Input above `eDischargeDisableV` (default 16.0 V) |
+| 3 | `INPUT_HIGH_DISCHARGE_RESTRICTED` | Input at or above `eDischargeRestrictV` (default 16.4 V). Discharging slots run at reduced current. |
+| 4 | `INPUT_HIGH_DISCHARGE_DISABLED` | Input above `eDischargeDisableV` (default 16.8 V) |
 
 #### 3.1.2 `trip_status` bit layout
 
@@ -498,6 +498,10 @@ reject the record - both are appended, never inserted.
 | 3 | `OVER_CURRENT` | | 9 | `NO_CELL` |
 | 4 | `CMPSS_TRIP` | | 10 | `CELL_REVERSED` |
 | 5 | `GPIO_TRIP` | | 11 | `COMMS` |
+| 12 | `OVER_VOLTAGE` | | 13 | `DISCONNECT` |
+| 14 | `BTS_STOPPED` | | | |
+
+`BTS_STOPPED`: the unit shows the slot stopped without having ended the run.
 
 #### 3.9.3 `status_bits` — the BTS status word
 
@@ -526,7 +530,9 @@ carried through unchanged. Authoritative table:
 | 16 | — | **Unused, reads a constant 0** — see below | no |
 | 17 | `WD_TRIPPED` | Paused by the host watchdog | **yes — new in v2** |
 | 18 | `RESTORED` | Paused by a FRAM boot restore | **yes — new in v2** |
-| 19–23 | — | Reserved. **Bit 23 is the hard ceiling.** See below | — |
+| 19–21 | `BALANCING`, `READY`, `SOFT_START` | Pre-charge balance sequence | yes |
+| 22 | `BUS_LIMITED` | Running below its set current to hold the input bus in its window. Not a fault | yes |
+| 23 | — | Reserved. **Bit 23 is the hard ceiling.** See below | — |
 
 Bits 15, 17 and 18 are also decoded into the `bts_paused` / `bts_wd_tripped`
 / `bts_restored` bytes at offsets 40–42, and bit 2 into `bts_ended` at 43.

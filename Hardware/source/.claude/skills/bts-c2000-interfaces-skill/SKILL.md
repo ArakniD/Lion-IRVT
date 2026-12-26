@@ -254,10 +254,12 @@ temperature window and trip protection.
     group TOTAL and are divided** by the number of enabled members, so a group
     of four set to 6 A runs 1.5 A per slot. The accumulators stay per slot and
     undivided, so a host wanting the group's charge sums its members.
-- Unit-level input bus voltage enforces charge/discharge restrict and disable
-  thresholds — **at mode-write time and again at 10 Hz in `C1()`**. A slot in
-  calibration is exempt from both; missing either one stops the slot a
-  fraction of a second after it starts.
+- Unit-level input bus voltage: the **restrict** limits fold current back
+  (`serviceBusFoldback()`, status bit 22 `BUS_LIMITED`) and stop nothing; the
+  **disable** limits stop a slot or refuse a start, **at mode-write time and
+  again in `C1()`**. A slot in calibration is exempt from both. Until
+  2026-12-26 the restrict limits stopped slots: six discharging at 8 A lift
+  the bus 0.5 V, so all of them were cut together with no fault bit.
 - WS2812B LEDs reflect running / charging / discharging / trip, plus a white
   flash for the slot under calibration and a flash for a paused slot. **`BTS_LED_DRIVER_ENABLED`
   is currently `false`** — see the console note below.
@@ -741,10 +743,10 @@ time rather than the BTS's fixed 150 ms step.
 
 ### Build and debug notes
 
-- **Starting a debug session loads only `cpu1`.** CPU2 keeps running whatever
-  was in its RAM. Since CPU2 owns I2CA, a CPU1-only reload leaves the ESP32
-  link dead while CPU1 looks perfectly healthy. Load CPU2's `.out`
-  explicitly, then restart.
+- **Programming, resetting or starting the C2000: follow the
+  `bts-c2000-program-and-start` skill, step by step, every time.** CPU1 starts
+  CPU2; the debugger never does. An earlier version of this note said to load
+  CPU2 and restart, which leaves CPU2 without its pins and CPU1 starved.
 - **Do not halt CPU2 mid-I2C-transaction.** A breakpoint that stops the core
   while the host-facing target is part way through a transfer leaves the I2C
   target **wedged**: SCL held low with `BUS_BUSY` set and no interrupt

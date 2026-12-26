@@ -690,6 +690,10 @@ void BTS_setupSfraGui(void)
 //
 
 
+volatile float32_t BTS_busFold_pu[2];           // set to 1.0 in main()
+volatile uint32_t  BTS_dbgSwTrips[NUM_CHANNELS];
+volatile int16_t   BTS_dbgSwTripRaw[NUM_CHANNELS];
+
 #pragma CODE_SECTION(BTS_updateReference,"ramfuncs");
 void BTS_updateReference(BTS_userInput *userInput, BTS_ctrlLoopVariable *ctrlLoopVariable)
 {
@@ -782,6 +786,13 @@ void BTS_updateReference(BTS_userInput *userInput, BTS_ctrlLoopVariable *ctrlLoo
     //
     ctrlLoopVariable->ioutRef_pu *= userInput->startRamp_pu;
 
+    //
+    // BUS FOLDBACK: 1.0 unless the input bus is at the edge of its window, and
+    // then every slot pushing it that way gives up the same share of current.
+    //
+    ctrlLoopVariable->ioutRef_pu *=
+        BTS_busFold_pu[(userInput->direction_logic == 1) ? 1U : 0U];
+
     ctrlLoopVariable->dutySetRef_pu=  userInput->dutyRef_pu;
 
     if(userInput->direction_logic ==1) {
@@ -824,6 +835,14 @@ void BTS_updateReference(BTS_userInput *userInput, BTS_ctrlLoopVariable *ctrlLoo
         if ((ctrlLoopVariable->tripFlag != 0U) && (userInput->releaseArmed == 0U)) {
             userInput->releaseArmed = 1U;
         } else {
+            //
+            // releaseArmed is 1 at the release of a start and 2 from then on,
+            // so a release at 2 is a software trip letting go mid-run.
+            //
+            if ((ctrlLoopVariable->tripFlag != 0U) && (userInput->releaseArmed == 2U)) {
+                BTS_dbgSwTrips[ctrlLoopVariable - BTS_ctrlLoopVariables]++;
+            }
+            userInput->releaseArmed = 2U;
             ctrlLoopVariable->tripFlag=0;
         }
     }

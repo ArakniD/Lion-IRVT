@@ -46,11 +46,17 @@ a calibration.
 >
 > **Two things that look like faults and are not:**
 >
-> - **A discharge that stops after a few seconds with no fault bit** is the
->   input-bus guard. The energy a discharge removes goes back onto the input;
->   a supply that cannot sink it rises toward `eDischargeRestrictV`, and the
->   slot is stopped there. Raise the limits (now 16.0 / 16.8 V, and 16.8 V is
->   the firmware ceiling) or give the input a load.
+> - **A discharge that runs below its set current**, with status bit 22
+>   (`BUS_LIMITED`), is the input-bus foldback. The energy a discharge removes
+>   goes back onto the input; as the bus nears `eDischargeRestrictV` every
+>   discharging slot gives up the same share of current to hold it there. Six
+>   slots at 8 A lifted this bench's supply from 14.5 V to 15.0 V. The limits
+>   are set for the 48P4S bank on the input: discharge folds back from 16.4 V
+>   and stops at 16.8 V (4.2 V per cell, also the firmware ceiling); charge
+>   folds back from 13.0 V and stops at 12.8 V. `AT+DRV?`, `AT+DDV?`, `AT+CRV?`
+>   and `AT+CDV?` read the live values. Before 2026-12-26 the slots were
+>   stopped at the restrict limit, with no fault bit, and a limit written by a
+>   host was lost at the next power cycle.
 > - **A discharge that ends at once as `FINISHED`** is the `V_MIN` cutoff, not
 >   a trip. A bench supply in current limit collapses the slot voltage the
 >   moment the converter starts drawing; give it more current headroom.

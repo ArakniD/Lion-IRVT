@@ -89,6 +89,21 @@ static int                     s_scl_gpio = -1;
  */
 static volatile bool           s_cal_poll_due;
 
+/*
+ * Stops the unit has not yet been seen to act on. See bts_link.h.
+ *
+ * STOP_CONFIRM_US has to outlast the unit's soft stop (up to 250 ms), its 8 Hz
+ * status refresh (125 ms) and a poll (~280 ms), or a stop that is working would
+ * be sent again on top of itself.
+ */
+#define STOP_CONFIRM_US         800000LL
+static volatile bool           s_stop_wanted[BTS_NUM_CHANNELS];
+static int64_t                 s_stop_sent_us[BTS_NUM_CHANNELS];
+
+/* A write that fails is tried once more: every one of them is idempotent, and
+ * one glitched transfer in the six a start needs used to fail the whole test. */
+#define BTS_WRITE_ATTEMPTS      2
+
 /* ------------------------------------------------------------------ */
 /* Low-level bus access. Callers must NOT hold s_bus_mutex.            */
 /* ------------------------------------------------------------------ */
@@ -194,10 +209,15 @@ static esp_err_t bus_write_reg(uint16_t reg_addr, float value)
     buf[1] = (uint8_t)(reg_addr & 0xFFu);
     bts_f32_to_wire(value, &buf[2]);
 
-    esp_err_t err = i2c_master_transmit(s_dev, buf, sizeof(buf), BTS_XFER_TIMEOUT_MS);
-    s_last_write_us = esp_timer_get_time();
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < BTS_WRITE_ATTEMPTS && err != ESP_OK; attempt++) {
+        err = i2c_master_transmit(s_dev, buf, sizeof(buf), BTS_XFER_TIMEOUT_MS);
+        s_last_write_us = esp_timer_get_time();
+        if (err != ESP_OK) {
+            bus_recover();
+        }
+    }
     if (err != ESP_OK) {
-        bus_recover();
         return err;
     }
 
@@ -258,12 +278,46 @@ esp_err_t bts_link_read_reg(uint16_t reg_addr, float *out_value)
     return bts_link_read_block(reg_addr, out_value, 1);
 }
 
+/* The slot whose mode register this address is, or -1. */
+static int mode_reg_slot(uint16_t reg_addr)
+{
+    if (reg_addr < BTS_SET_BASE ||
+        reg_addr >= BTS_SET_BASE + BTS_NUM_CHANNELS * BTS_SET_STRIDE ||
+        (reg_addr - BTS_SET_BASE) % BTS_SET_STRIDE != BTS_SET_MODE) {
+        return -1;
+    }
+    return (reg_addr - BTS_SET_BASE) / BTS_SET_STRIDE;
+}
+
+/*
+ * Every host-side mode write comes through here - the engine, BLE, HTTP and
+ * the AT console - so this is where a stop is noted and a start cancels one.
+ */
 esp_err_t bts_link_write_reg(uint16_t reg_addr, float value)
 {
+    const int  slot    = mode_reg_slot(reg_addr);
+    const bool is_stop = (slot >= 0) && (value == (float)BTS_MODE_STOP);
+    /* Only these set the slot running. A pause or a fault clear leaves a stop
+     * that is still being chased alone. */
+    const bool is_run  = (slot >= 0) && value > 0.0f &&
+                         ((uint32_t)value & (BTS_MODE_RUN | BTS_MODE_RESUME)) != 0;
+
+    /* Noted before the bus is taken: a stop that cannot get the bus is
+     * exactly the one the poll task has to send later. */
+    if (is_stop) {
+        s_stop_wanted[slot] = true;
+    }
     if (xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
+    /* Again under the mutex, so the last write to reach the unit decides. */
+    if (is_stop || is_run) {
+        s_stop_wanted[slot] = is_stop;
+    }
     esp_err_t err = bus_write_reg(reg_addr, value);
+    if (is_stop) {
+        s_stop_sent_us[slot] = esp_timer_get_time();
+    }
     xSemaphoreGive(s_bus_mutex);
     return err;
 }
@@ -572,6 +626,35 @@ const char *bts_link_cal_result_name(uint32_t result)
 /* ------------------------------------------------------------------ */
 
 /*
+ * Whether a slot's block could be real.
+ *
+ * The status word is a small whole number and never RUNNING and STOPPED at
+ * once; the rest are inside what the sense chains can read. Written so that a
+ * NaN fails. A block that fails is treated as a read that failed: the last good
+ * values stay, and no engine decision is made on it.
+ *
+ * C2000 builds before 2026-12-26 could publish a block of uninitialised memory
+ * for up to 125 ms - see mirrorCpu1Status() in com_cpu2.c.
+ */
+static bool runtime_plausible(const float *rt)
+{
+    const float st = rt[BTS_RT_STATUS        / BTS_REGISTER_SIZE];
+    const float v  = rt[BTS_RT_SENSE_VOLTAGE / BTS_REGISTER_SIZE];
+    const float i  = rt[BTS_RT_SENSE_CURRENT / BTS_REGISTER_SIZE];
+    const float t  = rt[BTS_RT_CELL_TEMP     / BTS_REGISTER_SIZE];
+
+    if (!(st >= 0.0f && st < 16777216.0f) || st != (float)(uint32_t)st) {
+        return false;
+    }
+    const uint32_t both = BTS_STATUS_RUNNING | BTS_STATUS_STOPPED;
+    if (((uint32_t)st & both) == both) {
+        return false;
+    }
+    return v >= -6.5f && v <= 6.5f && i >= -15.0f && i <= 15.0f &&
+           t >= -50.0f && t <= 150.0f;
+}
+
+/*
  * One channel, one transaction.
  *
  * The whole runtime block is 12 consecutive RO registers in map v2, which is
@@ -583,10 +666,13 @@ static void poll_one_channel(uint8_t ch, bts_channel_state_t *st, uint32_t trip_
 {
     float rt[BTS_RT_REG_COUNT];
 
-    if (bus_read_block(BTS_RT_ADDR(ch, 0), rt, BTS_RT_REG_COUNT) != ESP_OK) {
+    if (bus_read_block(BTS_RT_ADDR(ch, 0), rt, BTS_RT_REG_COUNT) != ESP_OK ||
+        !runtime_plausible(rt)) {
         st->valid = false;
+        st->consecutive_errors++;
         return;
     }
+    st->consecutive_errors = 0;
 
     const uint32_t status = (uint32_t)rt[BTS_RT_STATUS / BTS_REGISTER_SIZE];
 
@@ -684,6 +770,32 @@ static void poll_cal_window(bts_cal_state_t *cal, const bts_channel_state_t *cha
     }
 }
 
+/*
+ * Re-sends stops the unit has not acted on. Caller holds s_bus_mutex, and the
+ * unit has answered this cycle - there is no point retrying into a dead bus.
+ */
+static void service_stops(const bts_snapshot_t *snap)
+{
+    const int64_t now = esp_timer_get_time();
+
+    for (uint8_t ch = 0; ch < BTS_NUM_CHANNELS; ch++) {
+        if (!s_stop_wanted[ch] || now - s_stop_sent_us[ch] < STOP_CONFIRM_US) {
+            continue;
+        }
+        const bts_channel_state_t *st = &snap->channel[ch];
+        /* A follower runs and stops with its leader; the unit ignores a stop
+         * sent to one, so there is nothing to wait for. */
+        if ((st->valid && !(st->status_bits & BTS_STATUS_RUNNING)) ||
+            bts_slot_is_follower(&snap->unit, ch)) {
+            s_stop_wanted[ch] = false;
+            continue;
+        }
+        ESP_LOGW(TAG, "ch%u: stop not confirmed, sending it again", ch);
+        (void)bus_write_reg(BTS_SET_ADDR(ch, BTS_SET_MODE), (float)BTS_MODE_STOP);
+        s_stop_sent_us[ch] = esp_timer_get_time();
+    }
+}
+
 static void bts_poll_task(void *arg)
 {
     (void)arg;
@@ -701,7 +813,8 @@ static void bts_poll_task(void *arg)
      * healthily this task is polling.
      */
     for (;;) {
-        bool cycle_ok = true;
+        /* Whether anything answered - one good read is a live unit. */
+        bool answered = false;
 
         if (xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
             /*
@@ -721,6 +834,7 @@ static void bts_poll_task(void *arg)
                 }
             }
             if (unit_err == ESP_OK) {
+                answered = true;
                 /*
                  * The unit state is a small enum and the input voltage a
                  * bounded figure. A misread unit block - see bus_write_reg()
@@ -759,7 +873,6 @@ static void bts_poll_task(void *arg)
                 local.unit.group_size         = (uint8_t)(uint32_t)unit[6];
                 local.unit.watchdog_timeout_s = unit[7];
             } else {
-                cycle_ok = false;
                 /*
                  * There used to be a 112-address bus scan here, run every
                  * 40 failed cycles. It is gone, and must not come back:
@@ -788,9 +901,12 @@ unit_done:
 
             for (uint8_t ch = 0; ch < BTS_NUM_CHANNELS; ch++) {
                 poll_one_channel(ch, &local.channel[ch], local.unit.trip_status);
-                if (!local.channel[ch].valid) {
-                    cycle_ok = false;
+                if (local.channel[ch].valid) {
+                    answered = true;
                 }
+            }
+            if (answered) {
+                service_stops(&local);
             }
 
             /*
@@ -812,12 +928,15 @@ unit_done:
 
             xSemaphoreGive(s_bus_mutex);
         } else {
-            cycle_ok = false;
+            /* No poll at all: every slot went unread this cycle. */
+            for (uint8_t ch = 0; ch < BTS_NUM_CHANNELS; ch++) {
+                local.channel[ch].consecutive_errors++;
+            }
         }
 
-        local.unit.online = cycle_ok;
+        local.unit.online = answered;
         local.unit.last_poll_us = esp_timer_get_time();
-        if (cycle_ok) {
+        if (answered) {
             if (local.unit.consecutive_errors != 0) {
                 ESP_LOGI(TAG, "BTS link up");
             }
@@ -934,6 +1053,9 @@ void bts_snapshot_group_totals(bts_snapshot_t *snap)
             }
             if (!M->valid) {
                 L->valid = false;
+                if (M->consecutive_errors > L->consecutive_errors) {
+                    L->consecutive_errors = M->consecutive_errors;
+                }
                 break;
             }
             L->cell_current_a  += M->cell_current_a;

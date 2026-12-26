@@ -182,11 +182,16 @@
 #define MIN_VOLTAGE 8.0f
 #define MAX_VOLTAGE 16.8f
 
-// Default global voltage thresholds, used when the EEPROM copy is invalid
-#define DEFAULT_CHARGE_DISABLE_V     9.0f
-#define DEFAULT_CHARGE_RESTRICT_V    10.0f
-#define DEFAULT_DISCHARGE_RESTRICT_V 15.0f
-#define DEFAULT_DISCHARGE_DISABLE_V  16.0f
+// Default global voltage thresholds, used when the EEPROM copy is invalid.
+//
+// Set for the 48P4S lithium-ion bank on the input bus, which takes the cells'
+// discharge energy and supplies their charge: 16.8 V is 4.20 V per cell and
+// 12.8 V is 3.20 V. The current is folded back from the restrict values
+// (4.10 V and 3.25 V per cell), so the stops are the backstop.
+#define DEFAULT_CHARGE_DISABLE_V     12.8f
+#define DEFAULT_CHARGE_RESTRICT_V    13.0f
+#define DEFAULT_DISCHARGE_RESTRICT_V 16.4f
+#define DEFAULT_DISCHARGE_DISABLE_V  16.8f
 
 // Default cell temperature window
 #define DEFAULT_MAX_CELL_TEMP        85.0f
@@ -391,6 +396,11 @@ static void seedSlotTuningDefaults(void);
 //
 static volatile uint16_t tuningSavePending = 0U;
 
+//
+// Set by applyHostRegisterWrite() when a unit-wide voltage threshold changes.
+//
+static volatile uint16_t voltageSavePending = 0U;
+
 void uartSendResponse(const char* response);
 void saveCalibration(uint16_t channel);
 void loadCalibration(void);
@@ -467,6 +477,20 @@ void initI2C_Slave(void)
     Interrupt_enable(INT_I2CA_FIFO);
 
     I2C_enableModule(I2CA_BASE);
+
+    //
+    // ONE BYTE GOES INTO THE TRANSMIT FIFO BEFORE THE HOST EVER TALKS.
+    //
+    // TXFF is a level: with the interrupt level at "empty" it re-asserts the
+    // moment it is cleared, and i2cSlaveFifoISR() only refills the FIFO while a
+    // host is reading. So from init until the first address match the ISR
+    // re-entered endlessly and main() crawled - seen on hardware 2026-12-26,
+    // 5.5 million entries with not one byte received.
+    //
+    // It is also the lead-in byte every reply carries and the host discards.
+    // Each read leaves one behind for the next; this supplies the first.
+    //
+    I2C_putData(I2CA_BASE, 0x00U);
 }
 
 volatile uint16_t BTS_dbgI2cbMdr = 0xFFFFU;
@@ -1843,6 +1867,33 @@ void loadCalibration(void)
 // mark which of the two paths it established while a plain re-save preserves
 // whatever was already recorded.
 //
+//
+// Writes the four unit-wide voltage thresholds. Refused while they are out of
+// order, which they can be between one host write of a set and the next.
+//
+static bool saveGlobalVoltages(void)
+{
+    float32_t voltages[4];
+    uint16_t voltageBytes[16];
+    const uint16_t *src = (const uint16_t *)voltages;
+    uint16_t i;
+
+    if (!validateGlobalVoltages()) {
+        return false;
+    }
+
+    voltages[0] = registers[BTS_REG_IDX(eChargeDisableV)];
+    voltages[1] = registers[BTS_REG_IDX(eChargeRestrictV)];
+    voltages[2] = registers[BTS_REG_IDX(eDischargeRestrictV)];
+    voltages[3] = registers[BTS_REG_IDX(eDischargeDisableV)];
+
+    for (i = 0; i < 8U; i++) {
+        voltageBytes[i * 2U]      = src[i] & 0xFFU;
+        voltageBytes[i * 2U + 1U] = (src[i] >> 8) & 0xFFU;
+    }
+    return i2cWriteBlock(EEPROM_I2C_ADDR, EEPROM_GLOBAL_V_ADDR, voltageBytes, 16U);
+}
+
 static bool saveCalibrationFlags(uint16_t channel, uint32_t extraFlags)
 {
     BTS_channelCalibration cal;
@@ -1881,22 +1932,8 @@ static bool saveCalibrationFlags(uint16_t channel, uint32_t extraFlags)
     //
     // Channel 0 also carries the unit-wide voltage thresholds.
     //
-    if (channel == 0 && validateGlobalVoltages()) {
-        float32_t voltages[4];
-        uint16_t voltageBytes[16];
-        const uint16_t *src = (const uint16_t *)voltages;
-        uint16_t i;
-
-        voltages[0] = registers[BTS_REG_IDX(eChargeDisableV)];
-        voltages[1] = registers[BTS_REG_IDX(eChargeRestrictV)];
-        voltages[2] = registers[BTS_REG_IDX(eDischargeRestrictV)];
-        voltages[3] = registers[BTS_REG_IDX(eDischargeDisableV)];
-
-        for (i = 0; i < 8U; i++) {
-            voltageBytes[i * 2U]      = src[i] & 0xFFU;
-            voltageBytes[i * 2U + 1U] = (src[i] >> 8) & 0xFFU;
-        }
-        i2cWriteBlock(EEPROM_I2C_ADDR, EEPROM_GLOBAL_V_ADDR, voltageBytes, 16U);
+    if (channel == 0) {
+        (void)saveGlobalVoltages();
     }
 
     return written;
@@ -3570,6 +3607,14 @@ static volatile uint16_t stateSaveArmed = 0U;
 // the register file, so the external interfaces see current data. The seq
 // counter is even and unchanged across a consistent snapshot.
 //
+//
+// Passes that found no clean snapshot and left registers[] as it was. An
+// occasional one is normal - CPU1 was mid-publish - and costs one 125 ms
+// refresh. A count that climbs on every tick means CPU1 stopped mid-publish.
+//
+#define BTS_MIRROR_ATTEMPTS  4U
+volatile uint32_t BTS_dbgMirrorSkips = 0UL;
+
 static void mirrorCpu1Status(void)
 {
     uint32_t seqBefore;
@@ -3601,7 +3646,7 @@ static void mirrorCpu1Status(void)
     uint32_t groupSize;
     uint16_t ch;
     uint16_t i;
-    uint16_t attempts = 0;
+    uint16_t attempts;
     uint16_t restoreDone;
 
     //
@@ -3614,7 +3659,26 @@ static void mirrorCpu1Status(void)
     restoreDone = IPC_isFlagBusyLtoR(IPC_CPU2_L_CPU1_R,
                                      BTS_IPC_FLAG_STATE_RESTORE) ? 0U : 1U;
 
-    do {
+    //
+    // A SNAPSHOT IS USED ONLY IF ONE WAS TAKEN.
+    //
+    // This was a do/while on "seq changed", with a continue for an odd seq.
+    // In a do/while, continue jumps to the condition - so when CPU1 was
+    // mid-publish and seq had not moved in those few cycles, "seq changed" was
+    // false, the loop ended with attempts still 0, and everything below was
+    // published from locals that had never been written: whatever the last
+    // interrupt left on the stack, and in R1H and XT for the input voltage and
+    // the trip word.
+    //
+    // For up to 125 ms every slot then read as nonsense at once. CPU1 took its
+    // input voltage from that same block, so it could stop every charging or
+    // every discharging slot with no fault set, and the ESP32 saw trips and
+    // stops that never happened. Found by review 2026-12-26.
+    //
+    // Now the loop leaves early only through the break, which is reached only
+    // after a full copy with seq even and unchanged across it.
+    //
+    for (attempts = 0U; attempts < BTS_MIRROR_ATTEMPTS; attempts++) {
         seqBefore = cpu1Status.seq;
         if (seqBefore & 1U) {
             continue;   // CPU1 is mid-update
@@ -3651,9 +3715,14 @@ static void mirrorCpu1Status(void)
         slotMode    = cpu1Status.slotMode;
         slotEnable  = cpu1Status.slotEnable;
         groupSize   = cpu1Status.groupSize;
-    } while (cpu1Status.seq != seqBefore && ++attempts < 4U);
 
-    if (attempts >= 4U) {
+        if (cpu1Status.seq == seqBefore) {
+            break;      // unchanged across the copy: consistent
+        }
+    }
+
+    if (attempts >= BTS_MIRROR_ATTEMPTS) {
+        BTS_dbgMirrorSkips++;
         return;   // could not get a clean snapshot; try again next tick
     }
 
@@ -4109,6 +4178,16 @@ static void applyHostRegisterWrite(uint16_t regIdx, float32_t value)
     }
 
     //
+    // An input-bus threshold changed. Only a save of slot 1's calibration used
+    // to store these, so limits set by a host were gone at the next power
+    // cycle and the unit came back on the old ones.
+    //
+    if ((regIdx >= BTS_REG_IDX(eChargeDisableV)) &&
+        (regIdx <= BTS_REG_IDX(eDischargeDisableV))) {
+        voltageSavePending = 1U;
+    }
+
+    //
     // A slot limit changed: mark that slot for an immediate save rather than
     // waiting out the 6 s periodic sweep, so a power cut seconds after an
     // operator sets a charge current cannot lose it. The write itself still
@@ -4230,7 +4309,9 @@ static void serviceI2CTargetWatchdog(void)
 
     I2C_setEmulationMode(I2CA_BASE, I2C_EMULATION_FREE_RUN);
     I2C_enableModule(I2CA_BASE);
+    I2C_putData(I2CA_BASE, 0x00U);      // the lead-in byte - see initI2C_Slave()
 
+    txStagedUnsent = 0U;
     rxPhase        = eI2cAddrHi;
     rxDataIdx      = 0;
     txCount        = 0;
@@ -4288,6 +4369,18 @@ void BTS_serviceDeferredWork(void)
         // If the bus was busy the flag stays set and the save is retried on
         // the next pass - deferred, never dropped.
         //
+    }
+
+    //
+    // Input-bus thresholds, by the same rule. The flag comes down before the
+    // registers are read, so a write landing during the save raises it again.
+    //
+    if (voltageSavePending != 0U) {
+        if (i2cbFramAcquire()) {
+            voltageSavePending = 0U;
+            (void)saveGlobalVoltages();
+            i2cbFramRelease();
+        }
     }
 
     //
@@ -4927,6 +5020,39 @@ void main(void)
         ipcMsg.head = 0U;
     }
     ipcMsg.dropped = 0U;
+
+    //
+    // State that must not survive a warm reset. The project links with
+    // --ram_model, so a boot from flash neither loads .data nor clears .bss:
+    // after anything but a power-up these hold the last run's values. A stale
+    // stateSaveArmed lets the first mirror pass write over eight good F-RAM
+    // records before they are restored, and a stale i2cbFramBusy locks both
+    // the F-RAM and the temperature converters out for good.
+    //
+    {
+        uint16_t i;
+        for (i = 0U; i < NUM_CHANNELS; i++) {
+            stateSavePending[i] = 0U;
+        }
+        for (i = 0U; i < 2U; i++) {
+            adsState[i]         = eAdsIdle;
+            adsPending[i]       = 0U;
+            adsArmed[i]         = false;
+            adsGuard[i]         = 0U;
+            adsBusBusyPasses[i] = 0U;
+        }
+        stateSaveArmed         = 0U;
+        i2cbFramBusy           = 0U;
+        tuningSavePending      = 0U;
+        voltageSavePending     = 0U;
+        calRuntimeSavePending  = 0U;
+        calibrationSavePending = 0U;
+        rxPhase                = eI2cAddrHi;
+        txCount                = 0U;
+        txStagedUnsent         = 0U;
+        aasPrev                = 0U;
+        dirPrev                = 0U;
+    }
 
     initI2C_Master();
 

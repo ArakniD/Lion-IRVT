@@ -341,6 +341,22 @@ extern uint16_t btsSfraSlot;
 void BTS_setupHrpwmMepScaleFactor(void);
 
 void BTS_updateReference(BTS_userInput *, BTS_ctrlLoopVariable *);
+
+//
+// Input-bus foldback, 0..1, multiplied into every current reference: [0] for
+// a discharging slot, [1] for a charging one. Owned by serviceBusFoldback()
+// in bts_cpu1.c.
+//
+extern volatile float32_t BTS_busFold_pu[2];
+
+//
+// The software over-current trip blinks a running stage off for about a
+// millisecond and ramps it back up, and nothing else records that. Per slot,
+// how many times, and the last raw sample that did it (32768 = 10 A), which
+// is what tells a real peak from a corrupt reading.
+//
+extern volatile uint32_t BTS_dbgSwTrips[NUM_CHANNELS];
+extern volatile int16_t  BTS_dbgSwTripRaw[NUM_CHANNELS];
 void BTS_initUserVariables(void);
 void BTS_initProgramVariables(void);
 void BTS_initController(void);
@@ -406,6 +422,9 @@ static inline void BTS_tripEpwm(uint32_t EPWM_BASE, BTS_DCL_CTRL_TYPE* ctrl_cc, 
 #if(BTS_OCP_TRIGGER)
     if(current_16b> (ctrlLoopVariable->ioutTrip_16b) ||current_16b<(ctrlLoopVariable->ioutTrip_n_16b)){
 
+        if (ctrlLoopVariable->tripFlag == 0U) {
+            BTS_dbgSwTripRaw[ctrlLoopVariable - BTS_ctrlLoopVariables] = current_16b;
+        }
         ctrlLoopVariable->tripFlag=1;
     }
 
