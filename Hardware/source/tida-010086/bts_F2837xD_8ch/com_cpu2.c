@@ -3921,6 +3921,13 @@ static void hostWatchdogTick(void)
         return;
     }
 
+    //
+    // Published on every tick, not only when a second is counted off: a host
+    // that polls reloads hostWdTicks before it ever reaches one, and the
+    // register stayed at 0 for good after a timeout.
+    //
+    registers[BTS_REG_IDX(eWatchdogRemaining_s)] = (float32_t)hostWdRemaining_s;
+
     if (++hostWdTicks < BTS_TIMER_TICKS_PER_S) {
         return;
     }
