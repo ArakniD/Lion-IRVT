@@ -24,7 +24,7 @@ so the strip saw framing noise and latched nothing. **No pixel ever lit from
 the C2000.** Nor could it be fixed there: driving a WS2812B needs a peripheral
 that emits a free-running bit pattern, which means SPI, and GPIO29 — the wire
 that physically exists — has no SPI mux option at all. The string moved to the
-ESP32, which drives it from SPI3 MOSI on its GPIO13; see
+ESP32, which drives it from SPI3 MOSI on its GPIO25; see
 [`led_strip.h`](../esp32-btle-proxy/components/led_strip/include/led_strip.h)
 and
 [`supervision-and-state-design.md` §2.5.1](supervision-and-state-design.md#251-slot-indication--the-ws2812b-string).
@@ -99,6 +99,22 @@ AT+C<n>PAUSE            pause slot n (0-7)
 AT+C<n>RESUME           resume slot n
 ```
 
+The ESP32 console adds the test sequence, which lives there and not in the
+unit. `n` is 0-7 here too:
+
+```
+AT+T<n>START            start slot n's test, from its saved profile
+AT+T<n>ABORT            stop slot n, end its test and clear its fault
+AT+T<n>?                +T<n>=<state>,fault:<fault>,test_s:<s>,phase_s:<s>,mah:<mAh>,result_mah:<mAh>
+```
+
+`AT+SYSINFO?`, also only on the ESP32, ends with a line for the unit:
+`+SYSINFO=unit_reset:<cause>,fault_restarts:<n>`. See the reset report in
+[`api-specification.md`](api-specification.md).
+
+`mah` is the current phase's count, `result_mah` the last measured discharge.
+A start that is refused answers `ERROR: Refused`.
+
 Every line is terminated `\r` or `\n`; every response ends `\r\n`.
 
 **A bare `AT` is ignored, deliberately.** Both consoles test for the `AT+`
@@ -150,7 +166,7 @@ float32.
 ## 4. Register names
 
 Every register in the map has a short and a long name, both accepted. The
-table is `uartRegConfig[]` in `registers.c` — **280 registers, 114 read-only,
+table is `uartRegConfig[]` in `registers.c` — **282 registers, 116 read-only,
 166 writable.**
 
 | Example | Short | Long |

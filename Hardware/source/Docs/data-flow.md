@@ -170,7 +170,7 @@ flowchart LR
         DCLCV["CV DF22 @ 31.96 kHz<br/>(designed for 31.25 kHz)"]
         DCLCC["CC DF22 @ 31.96 kHz<br/>(designed for 31.25 kHz)"]
         HR["HRPWM duty<br/>EPWM1–8 @ 99.67 kHz"]
-        TRIP["BTS_tripEpwm() ±8 A<br/>BTS_ctrlDirection()<br/><b>raw, unfiltered</b>"]
+        TRIP["BTS_tripEpwm() ±9 A<br/>BTS_ctrlDirection()<br/><b>raw, unfiltered</b>"]
     end
 
     subgraph TEL ["Telemetry branch"]
@@ -579,6 +579,25 @@ into the settings range.
   write from `eCalSlot` covering slot/command/argument delivers them in
   exactly the wrong order.
 
+### How a start reaches the stage
+
+A start or resume does four things in a fixed order, and the release is last:
+
+1. **Limits latched** from the settings registers (`slotLatchLimits()`).
+2. **Feed-forward duty** Vout/Vin seeded (`BTS_seedConverterDuty()`).
+3. **Soft start armed** (`slotSoftStartArm()`): the current-reference scale
+   `startRamp_pu` goes to 0, and any stale comparator one-shot latch
+   (`TZOSTFLG.DCAEVT1`) left by a trip armed while the slot sat idle is
+   cleared.
+4. **`enable_logic` set.** `BTS_updateReference()` copies the references and
+   seed and clears `tripFlag` as its LAST step, so the control ISR never
+   releases on a half-written reference.
+
+The CC reference then climbs from 0 A to the setpoint over 50 ms
+(`BTS_SOFT_START_RAMP_MS`), mirroring the 50 ms soft stop. Any release -
+including a software over-current trip releasing mid-run - restarts the ramp
+from zero.
+
 ---
 
 ## 4. Settings and persistence
@@ -827,8 +846,8 @@ unit for 30 seconds, every running slot pauses with the converter off and
 `BTS_STATUS_WD_TRIPPED` set.
 
 It is a supervision timeout measured in seconds. It is **not** over-current
-protection. That is the software check in `BTS_tripEpwm()` (±8 A, every
-control pass) and the CMPSS hardware trips (±9.5 A, within a switching cycle)
+protection. That is the software check in `BTS_tripEpwm()` (±9 A, every
+control pass) and the CMPSS hardware trips (±9.75 A, within a switching cycle)
 — whose level is still untested against a real over-current, so on the bench
 the supply's own current limit remains the protection to trust.
 
@@ -849,8 +868,8 @@ flowchart LR
     LINK["bts_link poll<br/>9 bursts / 250 ms"]
     SNAP["bts_snapshot_t<br/>status_bits + decoded flags"]
     TASK["led_strip task<br/>FreeRTOS, priority 4,<br/>every 25 ms"]
-    ENC["encode_pixel()<br/>RGB to GRB, brightness 64/255,<br/>4 SPI bits per WS2812B bit"]
-    SPI["SPI3 / VSPI MOSI, GPIO13<br/>2.5 MHz, 96 bytes, one DMA transfer"]
+    ENC["encode_pixel()<br/>RGB to GRB, brightness 13/255 (5%, capped),<br/>4 SPI bits per WS2812B bit"]
+    SPI["SPI3 / VSPI MOSI, GPIO25<br/>3.2 MHz, 96 bytes, one DMA transfer"]
     STRIP["8 x WS2812B<br/>one pixel per slot"]
     EYE["Operator"]
 
@@ -867,6 +886,14 @@ It is deliberately **not** in the clients-and-transports diagram above. Every
 arrow there carries a command inbound to a control surface; this one carries
 nothing but indication outbound, has no client at either end, and reaches no
 register.
+
+The panel is no longer outbound only. Its encoder menu reaches the test
+engine directly - start, stop, a supervised bare charge or discharge, cell
+settings, fault clear, pause and resume - through the same
+`test_engine_*` calls the BLE and HTTP handlers use, so it is subject to the
+same refusals and the same supervision. It never writes a register itself.
+
+The strip is chained in reverse: LED 1 is slot 8.
 
 ### Why the strip hangs off the proxy rather than the core that owns the slots
 
@@ -898,19 +925,22 @@ pin, and already held a decoded copy of every slot’s state.
 
 ### What the encoding costs, and the one number that is not the obvious one
 
-Each WS2812B bit becomes four SPI bits at **2.5 MHz** (80 MHz / 32): `1000`
-is a 0 at 400 ns high, `1100` is a 1 at 800 ns high. Both sit on the part’s
-exact nominal widths and the resulting 1600 ns slot is inside the 650–1850 ns
-it tolerates. Two WS2812B bits pack into one SPI byte, so 24 bits of colour
-is 12 bytes and the whole eight-pixel frame is **96 bytes in a single DMA
-transfer, 307 us**. MOSI rests low between frames, so the reset latch — which
-needs the line held low for at least 50 us — costs nothing.
+Each WS2812B bit becomes four SPI bits at **3.2 MHz** (80 MHz / 25, 312.5 ns
+each, a 1.25 us bit period): `1000` is a 0 at 312 ns high, `1110` is a 1 at
+938 ns high. A WS2812B samples DIN roughly 450-600 ns after each rising edge,
+and the two widths sit clearly either side of that, inside the datasheet's
+T0H 220-380 ns and T1H 580-1000 ns. Two WS2812B bits pack into one SPI byte,
+so 24 bits of colour is 12 bytes and the whole eight-pixel frame is **96
+bytes in a single DMA transfer, 240 us**. MOSI rests low between frames, so
+the reset latch costs nothing.
 
-**2.5 MHz and not 3.333 MHz** — the rate the commonly-cited write-up of this
-technique uses — because at 3.333 MHz the `1100` symbol gives a 600 ns T1H,
-**below the 650 ns minimum for a logic 1**. It works on many strips and fails
-on others, which on a safety indicator means intermittently wrong colours. The
-deviation is deliberate.
+The rate was **2.5 MHz** with `1000`/`1100` (T0H 400 ns, T1H 800 ns) until
+2026-10-15. On the bench every colour byte then decoded as 0xFF - each LED
+full white or a saturated primary, whatever the frame asked for, with the
+byte order and LED index still right. A WS2812B samples DIN roughly
+450-600 ns after the rising edge; a 400 ns zero, slowed further by the
+level shifter, was still high at that point and read as a one. The newer
+parts specify T0H at 220-380 ns for exactly this reason.
 
 Refresh is a **FreeRTOS task** (`led_strip`, priority 4, 3072-byte stack) at
 25 ms, not a timer ISR. That is the structural difference from the C2000

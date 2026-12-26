@@ -42,7 +42,7 @@ Ten facts that invalidate the obvious guess. Each is confirmed in source.
 0. **The register map is v2.1, and every v1 address is wrong.** Four regions
    — runtime (base 0, stride 48 B, RO), settings (base 384, stride 72 B),
    unit (960–1064) and slot tuning (1068–1116) — replacing v1's nine
-   scattered blocks. **280 registers, top address 1116.** A slot's live data
+   scattered blocks. **282 registers, top address 1124.** A slot's live data
    is now one contiguous 12-register burst, which took the ESP32 poll cycle
    from 33 transactions to 9. There is no compatibility window: the C2000 and
    any host flash together. Complete map: `Docs/api-specification.md` §2.8.
@@ -80,8 +80,16 @@ Ten facts that invalidate the obvious guess. Each is confirmed in source.
    termination and the CV loop are not yet. It was CC-only until then, and
    anything that says so is stale.
 
+   **The CV loop can only taper, never reverse.** Its output is clamped to
+   `0 .. ioutRef_pu` and signed by `direction_coeff`, and a discharge never
+   enters CV at all. It used to be clamped to ±`ioutRef_pu` and written
+   unsigned inside the CC/CV hysteresis band, so a discharge at its floor
+   *charged* the cell back to ~0.5 V above `V_MIN`, dropped to CC, sagged,
+   and charged again — never ending, never reaching the ESP32's recharge
+   (seen 2026-11-07, fixed in `BTS_ctrlISR()`).
+
 5. **The hardware over-current trips are live, and they arm on first run.**
-   All eight are enabled at ±9.5 A, above the software trip's ±8 A — layered,
+   All eight are enabled at ±9.75 A, above the software trip's ±9 A — layered,
    not duplicated, so the software path still catches an ordinary
    over-current and the comparator is there for a genuine short.
 
@@ -246,10 +254,12 @@ temperature window and trip protection.
     group TOTAL and are divided** by the number of enabled members, so a group
     of four set to 6 A runs 1.5 A per slot. The accumulators stay per slot and
     undivided, so a host wanting the group's charge sums its members.
-- Unit-level input bus voltage enforces charge/discharge restrict and disable
-  thresholds — **at mode-write time and again at 10 Hz in `C1()`**. A slot in
-  calibration is exempt from both; missing either one stops the slot a
-  fraction of a second after it starts.
+- Unit-level input bus voltage: the **restrict** limits fold current back
+  (`serviceBusFoldback()`, status bit 22 `BUS_LIMITED`) and stop nothing; the
+  **disable** limits stop a slot or refuse a start, **at mode-write time and
+  again in `C1()`**. A slot in calibration is exempt from both. Until
+  2026-12-26 the restrict limits stopped slots: six discharging at 8 A lift
+  the bus 0.5 V, so all of them were cut together with no fault bit.
 - WS2812B LEDs reflect running / charging / discharging / trip, plus a white
   flash for the slot under calibration and a flash for a paused slot. **`BTS_LED_DRIVER_ENABLED`
   is currently `false`** — see the console note below.
@@ -356,8 +366,21 @@ never write a slot's control state — it bumps `supervision.wdPauseSeq` and
 `serviceHostWatchdog()` on CPU1 acts on it.
 
 > **Not a substitute for the trip system.** Seconds, not switching cycles.
-> Hardware trips are off and `BTS_tripEpwm()` is still the only fast
-> protection.
+> Fast protection is `BTS_tripEpwm()` at 9 A and the comparators at 9.75 A.
+
+### The C2000 watching itself
+
+A C2000 fault stops every slot at once and restarts the unit; the slots come
+back `PAUSED` + `RESTORED`. CPU1's hardware watchdog (52 ms) is fed only from
+`serviceWatchdog()` in A1, which also checks that both control loops run on new
+frames and that each ADS131M08's STATUS top byte is 0. `serviceCpu2Heartbeat()`
+watches CPU2. All faults end in `BTS_HAL_failSafe()`. The cause is in
+`eResetCause` (1120). Design: `Docs/supervision-and-state-design.md` §4.5.
+
+- **Never block in a CPU1 background task for more than a few ms**, and never
+  feed the watchdog from anywhere else to get round it.
+- Halting CPU2 alone in the debugger restarts the unit after a second. Set
+  `BTS_wdInhibit = 1` on CPU1 first.
 
 ### F-RAM slot state persistence
 
@@ -692,7 +715,7 @@ time rather than the BTS's fixed 150 ms step.
 
 - **Never insert a register mid-map.** Hosts hard-code byte addresses; every
   addition goes into the spare space its region already carries, or above the
-  current top (1116) — but **there is no spare register left in any region**
+  current top (1124) — but **there is no spare register left in any region**
   since the 2026-09-22 compression, so a per-slot field now means a stride
   change. Adding one means updating, together: the enum, the
   `NUM_*` count, `TOTAL_REGISTERS`, `regConfig[]`, `uartRegConfig[]` (both are
@@ -733,10 +756,10 @@ time rather than the BTS's fixed 150 ms step.
 
 ### Build and debug notes
 
-- **Starting a debug session loads only `cpu1`.** CPU2 keeps running whatever
-  was in its RAM. Since CPU2 owns I2CA, a CPU1-only reload leaves the ESP32
-  link dead while CPU1 looks perfectly healthy. Load CPU2's `.out`
-  explicitly, then restart.
+- **Programming, resetting or starting the C2000: follow the
+  `bts-c2000-program-and-start` skill, step by step, every time.** CPU1 starts
+  CPU2; the debugger never does. An earlier version of this note said to load
+  CPU2 and restart, which leaves CPU2 without its pins and CPU1 starved.
 - **Do not halt CPU2 mid-I2C-transaction.** A breakpoint that stops the core
   while the host-facing target is part way through a transfer leaves the I2C
   target **wedged**: SCL held low with `BUS_BUSY` set and no interrupt

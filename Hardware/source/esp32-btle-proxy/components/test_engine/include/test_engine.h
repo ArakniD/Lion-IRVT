@@ -26,12 +26,10 @@
  *
  * WHY THE ENGINE TERMINATES THE DISCHARGE
  * ---------------------------------------
- * The BTS does not signal end-of-test on its own. status[].finished is
- * declared and published in the status bitfield but never set by any code
- * path on either C2000 core (only read, in publishStatusToCpu2()). So the
- * engine watches cell voltage against the cutoff itself and issues the stop.
- * If a future BTS build starts asserting BTS_STATUS_FINISHED, the engine
- * honours it as an additional termination condition.
+ * It is one of two that do. The BTS ends a run at the same cutoff and sets
+ * BTS_STATUS_FINISHED, and the engine watches the cell voltage itself as well,
+ * so a phase ends on whichever sees it first. A slot that reads stopped WITHOUT
+ * that bit has not finished: that is SLOT_FAULT_BTS_STOPPED.
  *
  * SLOTS THE BTS IS HOLDING
  * ------------------------
@@ -41,6 +39,12 @@
  * fault nor an idle slot the engine may reuse. Nothing auto-resumes - the
  * cell may have been swapped while the unit was off - and a start or a
  * reconfigure is refused until an operator resumes or aborts it.
+ *
+ * A RESTART OF THIS BOARD
+ * -----------------------
+ * Does not end a test. Every run is checkpointed to flash, and at boot a slot
+ * the unit is still driving is taken up in the phase it was in, with what the
+ * unit counted meanwhile. See "Run persistence" in test_engine.c.
  *
  * SAFETY
  * ------
@@ -87,6 +91,15 @@ typedef enum {
      * slot is parked, visible, and resumable only by an operator.
      */
     SLOT_STATE_BTS_PAUSED,
+    /*
+     * A bare charge or discharge started with test_engine_run_direct(), not
+     * a test. The engine supervises it exactly as it does a test phase -
+     * temperature, over-current, trips, unit state and the time limit - and
+     * ends it when the BTS terminates or the voltage limit is reached, but it
+     * records no result. Appended rather than inserted so every existing
+     * state keeps its number on the wire.
+     */
+    SLOT_STATE_DIRECT,
     SLOT_STATE_COUNT,
 } slot_state_t;
 
@@ -103,8 +116,36 @@ typedef enum {
     SLOT_FAULT_NO_CELL,
     SLOT_FAULT_CELL_REVERSED,
     SLOT_FAULT_COMMS,
+    /*
+     * A charge carried the cell past its charge_v_max by OVER_VOLTAGE_MARGIN_V.
+     * The C2000's CV loop should hold it there; this is the engine's backstop
+     * for when it does not. Appended, so every earlier fault keeps its number.
+     */
+    SLOT_FAULT_OVER_VOLTAGE,
+    /*
+     * The unit stopped a running slot with its group-disconnect bit set: its
+     * two voltage readings disagreed (a cell pulled or a contact opened), or
+     * a group member strayed. Appended, so every earlier fault keeps its
+     * number on the wire.
+     */
+    SLOT_FAULT_DISCONNECT,
+    /*
+     * The unit shows the slot stopped without having ended the run: it refused
+     * the start, something else stopped it, or the slot was found stopped after
+     * this board restarted. Appended.
+     */
+    SLOT_FAULT_BTS_STOPPED,
     SLOT_FAULT_COUNT,
 } slot_fault_t;
+
+/*
+ * Default shipping state of charge, percent of the capacity the test just
+ * measured. 30%: the safe state for shipping lithium-ion cells (IATA caps
+ * air-freight cells at 30% SoC) and a good long-term storage level. It was
+ * 60% until 2026-11-19, which was a mistake in the original research.
+ * Every interface - panel, BLE, HTTP - falls back to this one figure.
+ */
+#define SHIPPING_PCT_DEFAULT    30.0f
 
 /* Caller-supplied configuration for one slot. */
 typedef struct {
@@ -115,8 +156,34 @@ typedef struct {
     float            charge_c;                 /* 0 => chemistry default */
     float            discharge_c;              /* 0 => chemistry default */
     bool             auto_recharge_to_shipping;
-    float            shipping_pct;             /* default 60 */
+    float            shipping_pct;             /* default SHIPPING_PCT_DEFAULT, 30 */
     uint32_t         max_duration_minutes;     /* 0 => built-in default */
+
+    /*
+     * Direct overrides, set from the front panel. Each is 0 to inherit the
+     * chemistry/model value, and a non-zero one replaces it after resolution.
+     * They are clamped to the unit envelope and, for the two currents, to the
+     * model's own continuous rating - so an operator who dials in more than
+     * the cell is rated for gets the rating, and sees it read back.
+     *
+     * A current override wins over the matching C rate.
+     *
+     * They are bounded by the cell, not only by the unit: the charge voltage
+     * cannot be raised above the chemistry/model ceiling, the temperature
+     * limit cannot be raised above the chemistry's, and the cutoff cannot
+     * go below the chemistry's floor. Overrides exist to be more
+     * conservative than the defaults, never less.
+     *
+     * test_engine_configure() drops every override whenever the chemistry or
+     * model changes - whichever interface asked - because a voltage that was
+     * right for one chemistry is wrong for another.
+     */
+    float            charge_v_max;
+    float            discharge_v_min;
+    float            charge_current_a;
+    float            discharge_current_a;
+    float            charge_term_current_a;
+    float            temp_max_c;
 } slot_config_t;
 
 /* Recorded result of a completed test. */
@@ -164,8 +231,23 @@ typedef struct {
     slot_config_t    config;
     cell_resolved_profile_t profile;
 
+    /*
+     * voltage_v / current_a are the 16-bit ADS131M08 pair
+     * (eChX_SenseVoltage / eChX_SenseCurrent): what the CC loop regulates
+     * against and the BTS's own counters integrate. BLE, HTTP, the panel and
+     * the engine's own checks and coulomb counting all use these, so every
+     * host reports the same figure. sense_voltage_v / sense_current_a carry
+     * the same values and are kept for the callers that name them.
+     *
+     * They used to be the 12-bit internal-ADC pair (eChX_CellVoltage /
+     * eChX_CellCurrent), which runs a few percent off the ADS131M08 before
+     * calibration - ~10% low in current on slot 1 - so Home Assistant and the
+     * panel disagreed.
+     */
     float            voltage_v;
     float            current_a;
+    float            sense_voltage_v;
+    float            sense_current_a;
     float            temp_c;
     uint32_t         status_bits;
 
@@ -179,6 +261,17 @@ typedef struct {
     bool             bts_wd_tripped;
     bool             bts_restored;
     bool             bts_ended;
+    /*
+     * SLOT_STATE_DIRECT only: the direction the engine COMMANDED, which is
+     * known the instant the run starts. The status word's CHARGING and
+     * DISCHARGING bits come from the BTS on the next 250 ms poll, and until
+     * then they still describe the slot's previous state - a slot that has
+     * just been stopped has neither set. A reader that took the direction
+     * from the bits would show a charge as a discharge for up to a poll. Use
+     * this for a DIRECT run; the bits are for everything the engine did not
+     * start.
+     */
+    bool             direct_charge;
     /*
      * Which half of the BTS's CCCV law is regulating. A charge crosses from
      * CC to CV at the voltage limit and then tapers, so CV is the signal
@@ -229,6 +322,38 @@ esp_err_t test_engine_clear_fault(uint8_t slot);
  */
 esp_err_t test_engine_pause(uint8_t slot);
 esp_err_t test_engine_resume(uint8_t slot);
+
+/*
+ * Runs a bare charge or discharge on a slot, outside the test sequence.
+ *
+ * Pushes the slot's resolved limits and writes the BTS mode register, then
+ * holds the slot in SLOT_STATE_DIRECT so the engine supervises it like any
+ * test phase: over- and under-temperature, over-current, trips, the unit's
+ * input window and the time limit all fault it. That supervision is not
+ * optional - the C2000 treats cell temperature as advisory and enforces no
+ * temperature limit of its own. The run ends when the BTS terminates it, or
+ * at the voltage limit; test_engine_abort() stops it early.
+ *
+ * Refused (ESP_ERR_INVALID_STATE) on an unconfigured slot, while a test or a
+ * held pause owns it, and on a faulted slot; and (ESP_ERR_NOT_ALLOWED) while
+ * the unit latches a trip or a group disconnect on it, holds it paused, or
+ * it is disabled, a group follower or calibrating. A RUN written to a paused
+ * slot is a resume on the BTS, and resuming is an operator decision with its
+ * own command.
+ */
+esp_err_t test_engine_run_direct(uint8_t slot, bool charge);
+
+/*
+ * Resolves a configuration into the profile the engine would use: chemistry
+ * and model defaults, then the overrides above, clamped. What
+ * test_engine_configure() stores, without storing it - so a UI can show the
+ * effective value before committing.
+ *
+ * `slot` sets the current ceiling: 10 A per slot, times the enabled members
+ * of its group, because a group leader's currents are the group's total.
+ */
+esp_err_t test_engine_resolve(uint8_t slot, const slot_config_t *config,
+                              cell_resolved_profile_t *out);
 
 /*
  * Assigns a barcode/serial to a slot. Allowed at any point up to the moment

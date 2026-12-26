@@ -179,11 +179,11 @@ discharge at all.
 
 | Value | Name | Effect |
 |---|---|---|
-| 0 | `INPUT_LOW_CHARGE_DISABLED` | Input below `eChargeDisableV` (default 9.0 V). **No slot will start.** |
-| 1 | `INPUT_LOW_CHARGE_RESTRICTED` | Input below `eChargeRestrictV` (default 10.0 V). Charge refused. |
+| 0 | `INPUT_LOW_CHARGE_DISABLED` | Input below `eChargeDisableV` (default 12.8 V). **No slot will start.** |
+| 1 | `INPUT_LOW_CHARGE_RESTRICTED` | Input at or below `eChargeRestrictV` (default 13.0 V). Charging slots run at reduced current. |
 | 2 | `INPUT_OK` | Normal |
-| 3 | `INPUT_HIGH_DISCHARGE_RESTRICTED` | Input above `eDischargeRestrictV` (default 15.0 V). Discharge refused. |
-| 4 | `INPUT_HIGH_DISCHARGE_DISABLED` | Input above `eDischargeDisableV` (default 16.0 V) |
+| 3 | `INPUT_HIGH_DISCHARGE_RESTRICTED` | Input at or above `eDischargeRestrictV` (default 16.4 V). Discharging slots run at reduced current. |
+| 4 | `INPUT_HIGH_DISCHARGE_DISABLED` | Input above `eDischargeDisableV` (default 16.8 V) |
 
 #### 3.1.2 `trip_status` bit layout
 
@@ -285,7 +285,7 @@ assume the write went where slot-select points.
 | 4 | 4 | `float32` | `capacity_mah` | 0 → the model's default |
 | 8 | 4 | `float32` | `charge_c` | C-rate. 0 → the chemistry's default |
 | 12 | 4 | `float32` | `discharge_c` | C-rate. 0 → the chemistry's default |
-| 16 | 4 | `float32` | `shipping_pct` | Storage state of charge, percent. `<= 0` on write → 60.0 |
+| 16 | 4 | `float32` | `shipping_pct` | Storage state of charge, percent. `<= 0` on write → 30.0 |
 | 20 | 4 | `uint32` | `max_duration_minutes` | Test timeout. 0 → no limit |
 | 24 | 24 | `char[24]` | `model_name` | Not guaranteed NUL-terminated |
 | 48 | 32 | `char[32]` | `serial` | Not guaranteed NUL-terminated |
@@ -474,11 +474,19 @@ must not either.
 
 | Value | Name | | Value | Name |
 |---|---|---|---|---|
-| 0 | `IDLE` | | 5 | `DISCHARGE_REST` |
-| 1 | `CHECK_REST` | | 6 | `RECHARGE` |
-| 2 | `CHARGE` | | 7 | `COMPLETE` |
-| 3 | `REST` | | 8 | `FAULT` |
-| 4 | `DISCHARGE` | | 9 | `ABORTED` |
+| 0 | `IDLE` | | 6 | `RECHARGE` |
+| 1 | `CHECK_REST` | | 7 | `COMPLETE` |
+| 2 | `CHARGE` | | 8 | `FAULT` |
+| 3 | `REST` | | 9 | `ABORTED` |
+| 4 | `DISCHARGE` | | 10 | `BTS_PAUSED` |
+| 5 | `DISCHARGE_REST` | | 11 | `DIRECT` |
+
+`BTS_PAUSED` (10) is a run the unit is holding paused that the engine did not
+start or lost with a reset. `DIRECT` (11) is a bare charge or discharge from
+the front panel's Run mode, supervised by the engine but with no test
+sequence; the status word's `CHARGING`/`DISCHARGING` bit gives the direction.
+A client that does not know a value should treat it as `IDLE` rather than
+reject the record - both are appended, never inserted.
 
 #### 3.9.2 `slot_fault_t`
 
@@ -490,6 +498,10 @@ must not either.
 | 3 | `OVER_CURRENT` | | 9 | `NO_CELL` |
 | 4 | `CMPSS_TRIP` | | 10 | `CELL_REVERSED` |
 | 5 | `GPIO_TRIP` | | 11 | `COMMS` |
+| 12 | `OVER_VOLTAGE` | | 13 | `DISCONNECT` |
+| 14 | `BTS_STOPPED` | | | |
+
+`BTS_STOPPED`: the unit shows the slot stopped without having ended the run.
 
 #### 3.9.3 `status_bits` — the BTS status word
 
@@ -518,7 +530,9 @@ carried through unchanged. Authoritative table:
 | 16 | — | **Unused, reads a constant 0** — see below | no |
 | 17 | `WD_TRIPPED` | Paused by the host watchdog | **yes — new in v2** |
 | 18 | `RESTORED` | Paused by a FRAM boot restore | **yes — new in v2** |
-| 19–23 | — | Reserved. **Bit 23 is the hard ceiling.** See below | — |
+| 19–21 | `BALANCING`, `READY`, `SOFT_START` | Pre-charge balance sequence | yes |
+| 22 | `BUS_LIMITED` | Running below its set current to hold the input bus in its window. Not a fault | yes |
+| 23 | — | Reserved. **Bit 23 is the hard ceiling.** See below | — |
 
 Bits 15, 17 and 18 are also decoded into the `bts_paused` / `bts_wd_tripped`
 / `bts_restored` bytes at offsets 40–42, and bit 2 into `bts_ended` at 43.

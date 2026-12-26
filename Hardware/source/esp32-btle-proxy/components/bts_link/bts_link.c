@@ -18,7 +18,57 @@
 
 static const char *TAG = "bts_link";
 
-#define BTS_XFER_TIMEOUT_MS     100
+/*
+ * Per-transfer timeout. The longest transfer is a 32-register HTTP read,
+ * 2 + 1 + 128 bytes - ~1.2 k bit times, ~8 ms at 150 kHz, and still well
+ * inside this if the bus is ever run slower again.
+ */
+#define BTS_XFER_TIMEOUT_MS     200
+
+/*
+ * Bus clock: 150 kHz since 2026-11-12.
+ *
+ * HISTORY. It ran at 50 kHz against the BTS board's 10 kOhm pull-ups, which
+ * over the ribbon rise in ~850 ns at 100 pF - too slow for anything faster.
+ * With cells fitted and converters switching, reads came back with values
+ * from the wrong registers (a slot 1 "current" of 1262.15, which is slot 8's
+ * charge mAh) and status flags flickering, so it was dropped to 20 kHz. That
+ * did not cure it.
+ *
+ * THE HARDWARE FIX. A 4.7 kOhm resistor was added in parallel with each
+ * 10 kOhm pull-up on SDA and SCL, ESP32 to C2000: 3.2 kOhm per line. At the
+ * same 100 pF that rises in ~270 ns, a third of the time, and a stiffer
+ * pull-up is three times harder for coupled switching noise to move. With
+ * it, 150 kHz has the rise time to spare - inside standard mode's 1000 ns and
+ * fast mode's 300 ns at up to ~110 pF - and the I2C reads were stable with
+ * slots charging.
+ *
+ * Do NOT run this fast on a board without the extra pull-ups: at 10 kOhm the
+ * edges miss the bit period and every transfer becomes a gamble. See
+ * Docs/hardware-resources.md section 10.
+ *
+ * Cost of the speed: none. A poll cycle (9 reads, ~460 bytes) takes ~30 ms,
+ * so readings refresh about every 280 ms.
+ */
+#define BTS_I2C_SCL_HZ          150000
+
+/*
+ * Minimum gap between two register WRITES to the unit.
+ *
+ * The C2000 hands each I2C write from CPU2 to CPU1 through a one-slot IPC
+ * mailbox, and CPU1 empties it only from task B3, about every 15 ms. A write
+ * that arrives while the mailbox is still full has its hand-off DROPPED - the
+ * value lands in registers[] but CPU1 never acts on it. CPU1 acts on the mode
+ * from the mailbox, so a start sent straight after the five limit writes was
+ * the one dropped: the mode register read 3 and the slot never ran.
+ *
+ * 30 ms is two B3 periods, so the mailbox has always drained before the next
+ * write. Reads are not paced - they never reach the mailbox. This is a
+ * workaround for the C2000 side; see ToDo 09.
+ */
+#define BTS_WRITE_GAP_MS        30
+
+static int64_t s_last_write_us;
 #define BTS_POLL_TASK_STACK     4096
 #define BTS_POLL_TASK_PRIO      6
 
@@ -38,6 +88,21 @@ static int                     s_scl_gpio = -1;
  * pre-command snapshot.
  */
 static volatile bool           s_cal_poll_due;
+
+/*
+ * Stops the unit has not yet been seen to act on. See bts_link.h.
+ *
+ * STOP_CONFIRM_US has to outlast the unit's soft stop (up to 250 ms), its 8 Hz
+ * status refresh (125 ms) and a poll (~280 ms), or a stop that is working would
+ * be sent again on top of itself.
+ */
+#define STOP_CONFIRM_US         800000LL
+static volatile bool           s_stop_wanted[BTS_NUM_CHANNELS];
+static int64_t                 s_stop_sent_us[BTS_NUM_CHANNELS];
+
+/* A write that fails is tried once more: every one of them is idempotent, and
+ * one glitched transfer in the six a start needs used to fail the whole test. */
+#define BTS_WRITE_ATTEMPTS      2
 
 /* ------------------------------------------------------------------ */
 /* Low-level bus access. Callers must NOT hold s_bus_mutex.            */
@@ -128,16 +193,67 @@ static esp_err_t bus_read_block(uint16_t reg_addr, float *out, size_t count)
 
 static esp_err_t bus_write_reg(uint16_t reg_addr, float value)
 {
+    /*
+     * Called with the bus mutex held, so every write path - limits, mode,
+     * calibration, the raw register API - is paced against every other. See
+     * BTS_WRITE_GAP_MS.
+     */
+    const int64_t since_us = esp_timer_get_time() - s_last_write_us;
+    if (since_us < (int64_t)BTS_WRITE_GAP_MS * 1000) {
+        const int64_t wait_ms = BTS_WRITE_GAP_MS - since_us / 1000;
+        vTaskDelay(pdMS_TO_TICKS(wait_ms > 0 ? wait_ms : 1) + 1);
+    }
+
     uint8_t buf[2 + BTS_REGISTER_SIZE];
     buf[0] = (uint8_t)((reg_addr >> 8) & 0xFFu);
     buf[1] = (uint8_t)(reg_addr & 0xFFu);
     bts_f32_to_wire(value, &buf[2]);
 
-    esp_err_t err = i2c_master_transmit(s_dev, buf, sizeof(buf), BTS_XFER_TIMEOUT_MS);
-    if (err != ESP_OK) {
-        bus_recover();
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < BTS_WRITE_ATTEMPTS && err != ESP_OK; attempt++) {
+        err = i2c_master_transmit(s_dev, buf, sizeof(buf), BTS_XFER_TIMEOUT_MS);
+        s_last_write_us = esp_timer_get_time();
+        if (err != ESP_OK) {
+            bus_recover();
+        }
     }
-    return err;
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /*
+     * REALIGN THE READ STREAM.
+     *
+     * The C2000 stages a reply byte as soon as a register address arrives,
+     * because it cannot know yet whether a read will follow. A write never
+     * sends it, and C2000 builds before 2026-11-11 left it queued - so the
+     * first read after any write came back one byte late and decoded as
+     * garbage. That read is the next cycle's unit block, and a garbage
+     * eTripStatus is what faulted slots 1 and 2 with a "cmpss_trip" the unit
+     * never raised, stopping a slot that was running happily.
+     *
+     * One throwaway read of the register just written absorbs the stray byte
+     * whatever the C2000 build, and costs nothing against a 30 ms write gap.
+     * On a fixed C2000 it is simply a correct read that is discarded.
+     *
+     * NOT through bus_read_block(): that keeps a whole-map receive buffer,
+     * 1121 bytes, on the caller's stack, and writes come from the NimBLE host
+     * task too, whose stack is 4 KB. A resume sent over BLE overflowed it and
+     * panicked the proxy (2026-11-12). Five bytes are all this needs.
+     */
+    {
+        const uint8_t addr_buf[2] = {
+            (uint8_t)((reg_addr >> 8) & 0xFFu),
+            (uint8_t)(reg_addr & 0xFFu),
+        };
+        uint8_t discard[1 + BTS_REGISTER_SIZE];
+        if (i2c_master_transmit_receive(s_dev, addr_buf, sizeof(addr_buf),
+                                        discard, sizeof(discard),
+                                        BTS_XFER_TIMEOUT_MS) != ESP_OK) {
+            bus_recover();
+        }
+    }
+    return ESP_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -162,12 +278,46 @@ esp_err_t bts_link_read_reg(uint16_t reg_addr, float *out_value)
     return bts_link_read_block(reg_addr, out_value, 1);
 }
 
+/* The slot whose mode register this address is, or -1. */
+static int mode_reg_slot(uint16_t reg_addr)
+{
+    if (reg_addr < BTS_SET_BASE ||
+        reg_addr >= BTS_SET_BASE + BTS_NUM_CHANNELS * BTS_SET_STRIDE ||
+        (reg_addr - BTS_SET_BASE) % BTS_SET_STRIDE != BTS_SET_MODE) {
+        return -1;
+    }
+    return (reg_addr - BTS_SET_BASE) / BTS_SET_STRIDE;
+}
+
+/*
+ * Every host-side mode write comes through here - the engine, BLE, HTTP and
+ * the AT console - so this is where a stop is noted and a start cancels one.
+ */
 esp_err_t bts_link_write_reg(uint16_t reg_addr, float value)
 {
+    const int  slot    = mode_reg_slot(reg_addr);
+    const bool is_stop = (slot >= 0) && (value == (float)BTS_MODE_STOP);
+    /* Only these set the slot running. A pause or a fault clear leaves a stop
+     * that is still being chased alone. */
+    const bool is_run  = (slot >= 0) && value > 0.0f &&
+                         ((uint32_t)value & (BTS_MODE_RUN | BTS_MODE_RESUME)) != 0;
+
+    /* Noted before the bus is taken: a stop that cannot get the bus is
+     * exactly the one the poll task has to send later. */
+    if (is_stop) {
+        s_stop_wanted[slot] = true;
+    }
     if (xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
+    /* Again under the mutex, so the last write to reach the unit decides. */
+    if (is_stop || is_run) {
+        s_stop_wanted[slot] = is_stop;
+    }
     esp_err_t err = bus_write_reg(reg_addr, value);
+    if (is_stop) {
+        s_stop_sent_us[slot] = esp_timer_get_time();
+    }
     xSemaphoreGive(s_bus_mutex);
     return err;
 }
@@ -228,7 +378,8 @@ static float clampf(float v, float lo, float hi)
     return v;
 }
 
-esp_err_t bts_link_set_limits(uint8_t channel, const bts_channel_limits_t *lim)
+esp_err_t bts_link_set_limits(uint8_t channel, const bts_channel_limits_t *lim,
+                              bts_limits_dir_t dir)
 {
     if (channel >= BTS_NUM_CHANNELS || lim == NULL) {
         return ESP_ERR_INVALID_ARG;
@@ -239,27 +390,36 @@ esp_err_t bts_link_set_limits(uint8_t channel, const bts_channel_limits_t *lim)
      * already clamped, but this function is reachable from the web API with
      * caller-supplied numbers, so clamp again here.
      */
+    /*
+     * The current ceiling is per SLOT, so a group's leader - whose current
+     * register is the group total, divided across the members by the C2000 -
+     * may hold up to that many slots' worth. Voltage is not scaled: parallel
+     * slots share one voltage.
+     */
     const float vmax = BTS_UNIT_MAX_VOLTAGE_V;
-    const float imax = BTS_UNIT_MAX_CURRENT_A;
+    const float imax = BTS_UNIT_MAX_CURRENT_A * (float)bts_link_group_members(channel);
 
     /*
      * The unit's limits became direction-agnostic in the 2026-09-22 register
      * compression: one VoltageMin/VoltageMax and one CurrentMin/CurrentMax
      * pair per slot, because the mode register already selects charge or
-     * discharge.
+     * discharge. bts_channel_limits_t keeps the four-way split because the
+     * cell profiles think in directions.
      *
-     * bts_slot_limits_t keeps the four-way split because the HTTP API, BLE
-     * and the cell profiles all expose it, so the two sides are reconciled
-     * here rather than forcing a host-visible change:
+     * VOLTAGES are combined as a window, which is right for them: V_MAX is the
+     * charge target, V_MIN the discharge cutoff, and each direction reads only
+     * its own one.
      *
      *   VoltageMin = min(charge_voltage_min, discharge_voltage_min)
      *   VoltageMax = max(charge_voltage_max, discharge_voltage_max)
-     *   CurrentMin = min(charge_current_min, discharge_current_min)
-     *   CurrentMax = max(charge_current_max, discharge_current_max)
      *
-     * Widest-window semantics: the unit must permit whichever direction the
-     * caller selects, and the per-direction envelope is enforced by the test
-     * sequencer here on the ESP32 rather than by the converter.
+     * CURRENTS are NOT combined. They used to be, as max() / min() of the two
+     * directions, and that was wrong: I_MAX is the SETPOINT the converter
+     * regulates to, not a ceiling. A charge set to 1 A ran at the discharge
+     * current whenever that was higher, and a charge's termination taper was
+     * written as the discharge's 0, so the unit never ended a charge on it.
+     * They are written for the direction about to start - see
+     * bts_limits_dir_t - and not at all when nothing is starting.
      *
      * min_cell_temp no longer exists on the unit - only a maximum is
      * enforced - so it is accepted and dropped.
@@ -268,25 +428,33 @@ esp_err_t bts_link_set_limits(uint8_t channel, const bts_channel_limits_t *lim)
                               clampf(lim->discharge_voltage_min, 0.0f, vmax));
     const float v_max = fmaxf(clampf(lim->charge_voltage_max, 0.0f, vmax),
                               clampf(lim->discharge_voltage_max, 0.0f, vmax));
-    const float i_min = fminf(clampf(lim->charge_current_min, 0.0f, imax),
-                              clampf(lim->discharge_current_min, 0.0f, imax));
-    const float i_max = fmaxf(clampf(lim->charge_current_max, 0.0f, imax),
-                              clampf(lim->discharge_current_max, 0.0f, imax));
 
-    struct { uint16_t addr; float value; } writes[] = {
-        { BTS_SET_ADDR(channel, BTS_SET_V_MIN), v_min },
-        { BTS_SET_ADDR(channel, BTS_SET_V_MAX), v_max },
-        { BTS_SET_ADDR(channel, BTS_SET_I_MIN), i_min },
-        { BTS_SET_ADDR(channel, BTS_SET_I_MAX), i_max },
-        { BTS_SET_ADDR(channel, BTS_SET_MAX_CELL_TEMP), lim->max_cell_temp },
-    };
+    float i_min = 0.0f;
+    float i_max = 0.0f;
+    if (dir == BTS_LIMITS_CHARGE) {
+        i_max = clampf(lim->charge_current_max, 0.0f, imax);
+        i_min = clampf(lim->charge_current_min, 0.0f, i_max);
+    } else if (dir == BTS_LIMITS_DISCHARGE) {
+        i_max = clampf(lim->discharge_current_max, 0.0f, imax);
+        i_min = 0.0f;
+    }
+
+    struct { uint16_t addr; float value; } writes[5];
+    size_t n = 0;
+    writes[n].addr = BTS_SET_ADDR(channel, BTS_SET_V_MIN);         writes[n++].value = v_min;
+    writes[n].addr = BTS_SET_ADDR(channel, BTS_SET_V_MAX);         writes[n++].value = v_max;
+    if (dir != BTS_LIMITS_NEUTRAL) {
+        writes[n].addr = BTS_SET_ADDR(channel, BTS_SET_I_MIN);     writes[n++].value = i_min;
+        writes[n].addr = BTS_SET_ADDR(channel, BTS_SET_I_MAX);     writes[n++].value = i_max;
+    }
+    writes[n].addr = BTS_SET_ADDR(channel, BTS_SET_MAX_CELL_TEMP); writes[n++].value = lim->max_cell_temp;
 
     if (xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
 
     esp_err_t err = ESP_OK;
-    for (size_t i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
+    for (size_t i = 0; i < n; i++) {
         /*
          * Deliberately one transaction per register rather than a burst.
          * Each RW write raises an IPC flag to CPU1, and these land in the
@@ -310,12 +478,25 @@ esp_err_t bts_link_set_limits(uint8_t channel, const bts_channel_limits_t *lim)
 /* ------------------------------------------------------------------ */
 
 /*
+ * How long the unit takes to publish a calibration command's result.
+ *
+ * eCalResult is not written by the I2C write: CPU1 acts on the opcode from
+ * task B3 (about every 15 ms), and CPU2 copies CPU1's result into registers[]
+ * from its 8 Hz timer - up to 125 ms later. Reading it straight after the
+ * opcode returned the PREVIOUS command's result, so a refusal surfaced one
+ * command late, against the wrong step. 250 ms is two CPU2 ticks.
+ */
+#define BTS_CAL_RESULT_SETTLE_MS    250
+
+/*
  * One calibration command, as the three-step sequence the design requires:
  * argument, opcode, result.
  *
- * All three run under one take of the bus mutex. The opcode is consumed on
- * write and self-clears, so an argument that lands after it - which is what
- * an interleaved caller would produce - would be applied to nothing.
+ * The argument and the opcode go out under one take of the bus mutex. The
+ * opcode is consumed on write and self-clears, so an argument that lands after
+ * it - which is what an interleaved caller would produce - would be applied to
+ * nothing. The mutex is released while the result settles so the poll loop is
+ * not stalled for it.
  */
 static esp_err_t cal_command(uint8_t opcode, float argument, uint32_t *out_result)
 {
@@ -328,12 +509,18 @@ static esp_err_t cal_command(uint8_t opcode, float argument, uint32_t *out_resul
         err = bus_write_reg(BTS_REG_CAL_COMMAND, (float)opcode);
     }
 
+    xSemaphoreGive(s_bus_mutex);
+
     float result = 0.0f;
     if (err == ESP_OK) {
-        err = bus_read_block(BTS_REG_CAL_RESULT, &result, 1);
+        vTaskDelay(pdMS_TO_TICKS(BTS_CAL_RESULT_SETTLE_MS));
+        if (xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            err = ESP_ERR_TIMEOUT;
+        } else {
+            err = bus_read_block(BTS_REG_CAL_RESULT, &result, 1);
+            xSemaphoreGive(s_bus_mutex);
+        }
     }
-
-    xSemaphoreGive(s_bus_mutex);
 
     if (out_result != NULL) {
         *out_result = (err == ESP_OK) ? (uint32_t)result : 0u;
@@ -359,13 +546,17 @@ esp_err_t bts_link_cal_enter(uint8_t slot, uint32_t *out_result)
     if (slot >= BTS_NUM_CHANNELS) {
         return ESP_ERR_INVALID_ARG;
     }
-    /* eCalSlot is a separate register from the argument, so it is set before
-     * the opcode rather than carried in it. */
+    /*
+     * The slot rides in the ARGUMENT of the ENTER command. eCalSlot is also
+     * written, for older C2000 firmware that still reads it, but it is a
+     * status mirror that CPU2 rewrites at 8 Hz - on its own it was overwritten
+     * before CPU1 read it, and ENTER failed with "argument out of range".
+     */
     esp_err_t err = bts_link_write_reg(BTS_REG_CAL_SLOT, (float)slot);
     if (err != ESP_OK) {
         return err;
     }
-    return cal_command(BTS_CAL_CMD_ENTER, 0.0f, out_result);
+    return cal_command(BTS_CAL_CMD_ENTER, (float)slot, out_result);
 }
 
 esp_err_t bts_link_cal_exit(uint32_t *out_result)
@@ -435,6 +626,35 @@ const char *bts_link_cal_result_name(uint32_t result)
 /* ------------------------------------------------------------------ */
 
 /*
+ * Whether a slot's block could be real.
+ *
+ * The status word is a small whole number and never RUNNING and STOPPED at
+ * once; the rest are inside what the sense chains can read. Written so that a
+ * NaN fails. A block that fails is treated as a read that failed: the last good
+ * values stay, and no engine decision is made on it.
+ *
+ * C2000 builds before 2026-12-26 could publish a block of uninitialised memory
+ * for up to 125 ms - see mirrorCpu1Status() in com_cpu2.c.
+ */
+static bool runtime_plausible(const float *rt)
+{
+    const float st = rt[BTS_RT_STATUS        / BTS_REGISTER_SIZE];
+    const float v  = rt[BTS_RT_SENSE_VOLTAGE / BTS_REGISTER_SIZE];
+    const float i  = rt[BTS_RT_SENSE_CURRENT / BTS_REGISTER_SIZE];
+    const float t  = rt[BTS_RT_CELL_TEMP     / BTS_REGISTER_SIZE];
+
+    if (!(st >= 0.0f && st < 16777216.0f) || st != (float)(uint32_t)st) {
+        return false;
+    }
+    const uint32_t both = BTS_STATUS_RUNNING | BTS_STATUS_STOPPED;
+    if (((uint32_t)st & both) == both) {
+        return false;
+    }
+    return v >= -6.5f && v <= 6.5f && i >= -15.0f && i <= 15.0f &&
+           t >= -50.0f && t <= 150.0f;
+}
+
+/*
  * One channel, one transaction.
  *
  * The whole runtime block is 12 consecutive RO registers in map v2, which is
@@ -446,10 +666,13 @@ static void poll_one_channel(uint8_t ch, bts_channel_state_t *st, uint32_t trip_
 {
     float rt[BTS_RT_REG_COUNT];
 
-    if (bus_read_block(BTS_RT_ADDR(ch, 0), rt, BTS_RT_REG_COUNT) != ESP_OK) {
+    if (bus_read_block(BTS_RT_ADDR(ch, 0), rt, BTS_RT_REG_COUNT) != ESP_OK ||
+        !runtime_plausible(rt)) {
         st->valid = false;
+        st->consecutive_errors++;
         return;
     }
+    st->consecutive_errors = 0;
 
     const uint32_t status = (uint32_t)rt[BTS_RT_STATUS / BTS_REGISTER_SIZE];
 
@@ -476,8 +699,19 @@ static void poll_one_channel(uint8_t ch, bts_channel_state_t *st, uint32_t trip_
     st->balancing     = (status & BTS_STATUS_BALANCING) != 0;
     st->ready         = (status & BTS_STATUS_READY) != 0;
     st->soft_start    = (status & BTS_STATUS_SOFT_START) != 0;
-    st->cmpss_trip = (trip_bits & BTS_TRIP_CMPSS(ch)) != 0;
-    st->gpio_trip  = (trip_bits & BTS_TRIP_GPIO(ch)) != 0;
+    /*
+     * A trip bit is believed only alongside the slot's own over-current bit.
+     *
+     * The C2000 sets both together - epwmTripISR() raises status bit 3 and
+     * the slot's eTripStatus pair in the same pass, and slotClearOverCurrent()
+     * clears both together - but they arrive here in two different
+     * transactions. Requiring both means a single bad read of the unit block
+     * can no longer fault a healthy, running slot, which is exactly what one
+     * misaligned read did on 2026-11-11.
+     */
+    const bool oc = (status & BTS_STATUS_OVERCURRENT) != 0;
+    st->cmpss_trip = oc && (trip_bits & BTS_TRIP_CMPSS(ch)) != 0;
+    st->gpio_trip  = oc && (trip_bits & BTS_TRIP_GPIO(ch)) != 0;
     st->valid      = true;
 }
 
@@ -536,6 +770,67 @@ static void poll_cal_window(bts_cal_state_t *cal, const bts_channel_state_t *cha
     }
 }
 
+/*
+ * Re-sends stops the unit has not acted on. Caller holds s_bus_mutex, and the
+ * unit has answered this cycle - there is no point retrying into a dead bus.
+ */
+static void service_stops(const bts_snapshot_t *snap)
+{
+    const int64_t now = esp_timer_get_time();
+
+    for (uint8_t ch = 0; ch < BTS_NUM_CHANNELS; ch++) {
+        if (!s_stop_wanted[ch] || now - s_stop_sent_us[ch] < STOP_CONFIRM_US) {
+            continue;
+        }
+        const bts_channel_state_t *st = &snap->channel[ch];
+        /* A follower runs and stops with its leader; the unit ignores a stop
+         * sent to one, so there is nothing to wait for. */
+        if ((st->valid && !(st->status_bits & BTS_STATUS_RUNNING)) ||
+            bts_slot_is_follower(&snap->unit, ch)) {
+            s_stop_wanted[ch] = false;
+            continue;
+        }
+        ESP_LOGW(TAG, "ch%u: stop not confirmed, sending it again", ch);
+        (void)bus_write_reg(BTS_SET_ADDR(ch, BTS_SET_MODE), (float)BTS_MODE_STOP);
+        s_stop_sent_us[ch] = esp_timer_get_time();
+    }
+}
+
+const char *bts_reset_cause_name(bts_reset_cause_t cause)
+{
+    static const char *const names[BTS_RESET_CAUSE_COUNT] = {
+        "POWER_ON", "EXTERNAL", "CPU1_HANG", "CPU1_CRASH", "HARDWARE",
+        "SENSING", "CPU2_LOST",
+    };
+    return (cause < BTS_RESET_CAUSE_COUNT) ? names[cause] : "?";
+}
+
+/*
+ * Caller holds the bus. False, keeping the last values, if there is no report
+ * yet: the C2000's comms core answers before its control core has published
+ * anything, and until then the registers read 0 - which would say POWER_ON
+ * straight after a fault. The group size is published with them and is never 0.
+ */
+static bool poll_reset_report(bts_unit_status_t *unit)
+{
+    float r[2];
+    if (unit->group_size == 0 ||
+        bus_read_block(BTS_REG_RESET_CAUSE, r, 2) != ESP_OK ||
+        !(r[0] >= 0.0f && r[0] < (float)BTS_RESET_CAUSE_COUNT) ||
+        !(r[1] >= 0.0f && r[1] <= 255.0f)) {
+        return false;
+    }
+    const bts_reset_cause_t cause = (bts_reset_cause_t)(uint32_t)r[0];
+    const uint32_t          count = (uint32_t)r[1];
+    if (cause >= BTS_RESET_CPU1_HANG && count != unit->reset_count) {
+        ESP_LOGE(TAG, "the unit restarted itself: %s (%lu since power-on)",
+                 bts_reset_cause_name(cause), (unsigned long)count);
+    }
+    unit->reset_cause = cause;
+    unit->reset_count = count;
+    return true;
+}
+
 static void bts_poll_task(void *arg)
 {
     (void)arg;
@@ -553,7 +848,8 @@ static void bts_poll_task(void *arg)
      * healthily this task is polling.
      */
     for (;;) {
-        bool cycle_ok = true;
+        /* Whether anything answered - one good read is a live unit. */
+        bool answered = false;
 
         if (xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
             /*
@@ -573,6 +869,31 @@ static void bts_poll_task(void *arg)
                 }
             }
             if (unit_err == ESP_OK) {
+                answered = true;
+                /*
+                 * The unit state is a small enum and the input voltage a
+                 * bounded figure. A misread unit block - see bus_write_reg()
+                 * on the stray byte older C2000 builds left behind - decodes
+                 * as nonsense in both, and acting on it faulted slot 1 on
+                 * 2026-11-11 with "unit_state" while Vin sat at 14.0 V
+                 * throughout. So a block whose state is not one of the five
+                 * values, or whose Vin is not a plausible supply, is dropped
+                 * and the last good one kept - one bad read never decides.
+                 */
+                const float state_f = unit[1];
+                const float vin_f   = unit[2];
+                const bool plausible =
+                    state_f >= 0.0f && state_f <= (float)BTS_UNIT_INPUT_HIGH_DISCHARGE_DISABLED &&
+                    state_f == (float)(uint32_t)state_f &&
+                    vin_f >= 0.0f && vin_f < 60.0f;
+                if (!plausible) {
+                    static uint32_t bad_log;
+                    if ((bad_log++ % 20u) == 0u) {
+                        ESP_LOGW(TAG, "unit block implausible (state %.3g, Vin %.3g); kept last",
+                                 (double)state_f, (double)vin_f);
+                    }
+                    goto unit_done;
+                }
                 local.unit.unit_state         = (bts_unit_state_t)(uint32_t)unit[1];
                 local.unit.input_voltage_v    = unit[2];
                 local.unit.trip_status        = (uint32_t)unit[3];
@@ -587,7 +908,6 @@ static void bts_poll_task(void *arg)
                 local.unit.group_size         = (uint8_t)(uint32_t)unit[6];
                 local.unit.watchdog_timeout_s = unit[7];
             } else {
-                cycle_ok = false;
                 /*
                  * There used to be a 112-address bus scan here, run every
                  * 40 failed cycles. It is gone, and must not come back:
@@ -612,11 +932,27 @@ static void bts_poll_task(void *arg)
                              s_scl_gpio, gpio_get_level(scl));
                 }
             }
+unit_done:
 
             for (uint8_t ch = 0; ch < BTS_NUM_CHANNELS; ch++) {
                 poll_one_channel(ch, &local.channel[ch], local.unit.trip_status);
-                if (!local.channel[ch].valid) {
-                    cycle_ok = false;
+                if (local.channel[ch].valid) {
+                    answered = true;
+                }
+            }
+            if (answered) {
+                service_stops(&local);
+
+                /* A restart shows as the link dropping, or, when it is quicker
+                 * than a poll, as the group size reading 0. */
+                static bool     report_due = true;
+                static uint32_t report_div;
+                if (!local.unit.online || local.unit.group_size == 0 ||
+                    (++report_div % 16u) == 0u) {
+                    report_due = true;
+                }
+                if (report_due) {
+                    report_due = !poll_reset_report(&local.unit);
                 }
             }
 
@@ -639,12 +975,15 @@ static void bts_poll_task(void *arg)
 
             xSemaphoreGive(s_bus_mutex);
         } else {
-            cycle_ok = false;
+            /* No poll at all: every slot went unread this cycle. */
+            for (uint8_t ch = 0; ch < BTS_NUM_CHANNELS; ch++) {
+                local.channel[ch].consecutive_errors++;
+            }
         }
 
-        local.unit.online = cycle_ok;
+        local.unit.online = answered;
         local.unit.last_poll_us = esp_timer_get_time();
-        if (cycle_ok) {
+        if (answered) {
             if (local.unit.consecutive_errors != 0) {
                 ESP_LOGI(TAG, "BTS link up");
             }
@@ -656,8 +995,8 @@ static void bts_poll_task(void *arg)
                 ESP_LOGI(TAG,
                     "BTS ok: state=%d Vin=%.2f ch0 V=%.3f I=%.3f T=%.1f",
                     (int)local.unit.unit_state, local.unit.input_voltage_v,
-                    local.channel[0].cell_voltage_v,
-                    local.channel[0].cell_current_a,
+                    local.channel[0].sense_voltage_v,
+                    local.channel[0].sense_current_a,
                     local.channel[0].cell_temp_c);
             }
             local.unit.consecutive_errors = 0;
@@ -689,6 +1028,94 @@ void bts_link_get_snapshot(bts_snapshot_t *out)
         xSemaphoreGive(s_snap_mutex);
     } else {
         memset(out, 0, sizeof(*out));
+    }
+}
+
+uint8_t bts_group_size(const bts_unit_status_t *unit)
+{
+    if (unit == NULL) {
+        return 1;
+    }
+    const uint8_t gs = unit->group_size;
+    return (gs == 2 || gs == 4 || gs == 8) ? gs : 1;
+}
+
+uint8_t bts_group_leader(const bts_unit_status_t *unit, uint8_t slot)
+{
+    const uint8_t gs = bts_group_size(unit);
+    return (uint8_t)(slot & (uint8_t)~(uint8_t)(gs - 1u));
+}
+
+uint8_t bts_group_members(const bts_unit_status_t *unit, uint8_t slot)
+{
+    if (unit == NULL) {
+        return 1;
+    }
+    const uint8_t gs     = bts_group_size(unit);
+    const uint8_t leader = bts_group_leader(unit, slot);
+    uint8_t n = 0;
+    for (uint8_t m = leader; m < leader + gs && m < BTS_NUM_CHANNELS; m++) {
+        if (m <= unit->slot_enable) {
+            n++;
+        }
+    }
+    return n ? n : 1;
+}
+
+bool bts_slot_is_follower(const bts_unit_status_t *unit, uint8_t slot)
+{
+    return bts_group_leader(unit, slot) != slot;
+}
+
+uint8_t bts_link_group_members(uint8_t slot)
+{
+    bts_unit_status_t u;
+    memset(&u, 0, sizeof(u));
+    if (s_snap_mutex != NULL &&
+        xSemaphoreTake(s_snap_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        u = s_snapshot.unit;
+        xSemaphoreGive(s_snap_mutex);
+    }
+    return bts_group_members(&u, slot);
+}
+
+void bts_snapshot_group_totals(bts_snapshot_t *snap)
+{
+    if (snap == NULL) {
+        return;
+    }
+    const uint8_t gs = bts_group_size(&snap->unit);
+    if (gs <= 1) {
+        return;
+    }
+    for (uint8_t leader = 0; leader < BTS_NUM_CHANNELS; leader += gs) {
+        bts_channel_state_t *L = &snap->channel[leader];
+        if (!L->valid || leader > snap->unit.slot_enable) {
+            continue;
+        }
+        for (uint8_t m = leader + 1; m < leader + gs && m < BTS_NUM_CHANNELS; m++) {
+            const bts_channel_state_t *M = &snap->channel[m];
+            if (m > snap->unit.slot_enable) {
+                continue;
+            }
+            if (!M->valid) {
+                L->valid = false;
+                if (M->consecutive_errors > L->consecutive_errors) {
+                    L->consecutive_errors = M->consecutive_errors;
+                }
+                break;
+            }
+            L->cell_current_a  += M->cell_current_a;
+            L->sense_current_a += M->sense_current_a;
+            L->charge_mah      += M->charge_mah;
+            L->charge_mwh      += M->charge_mwh;
+            L->discharge_mah   += M->discharge_mah;
+            L->discharge_mwh   += M->discharge_mwh;
+            L->status_bits     |= M->status_bits & (BTS_STATUS_OVERCURRENT |
+                                                    BTS_STATUS_GROUP_DISCONNECT);
+            L->cmpss_trip      |= M->cmpss_trip;
+            L->gpio_trip       |= M->gpio_trip;
+        }
     }
 }
 
@@ -767,9 +1194,9 @@ esp_err_t bts_link_init(const bts_link_config_t *config)
         int scl;
         uint32_t hz;
     } attempts[] = {
-        { config->sda_gpio, config->scl_gpio, 50000 },
+        { config->sda_gpio, config->scl_gpio, BTS_I2C_SCL_HZ },
         { config->sda_gpio, config->scl_gpio, 10000 },
-        { config->scl_gpio, config->sda_gpio, 50000 },
+        { config->scl_gpio, config->sda_gpio, BTS_I2C_SCL_HZ },
         { config->scl_gpio, config->sda_gpio, 10000 },
         { config->sda_gpio, config->scl_gpio,
           config->scl_speed_hz ? config->scl_speed_hz : 100000 },
@@ -823,14 +1250,14 @@ esp_err_t bts_link_init(const bts_link_config_t *config)
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = BTS_I2C_ADDRESS,
         /*
-         * 50 kHz, deliberately overriding config->scl_speed_hz (main.c asks
-         * for 100 kHz, which reaches only the bring-up probe list). The C2000
-         * target ISR does a fair amount of work per byte, the bus runs over a
-         * ribbon to the BTS board, and the board's 10k pull-ups are weak, so
-         * rise time - not bandwidth - is the binding constraint. Nothing here
-         * needs the throughput.
+         * BTS_I2C_SCL_HZ, deliberately overriding config->scl_speed_hz
+         * (main.c asks for 100 kHz, which reaches only the bring-up probe
+         * list). The C2000 target ISR does a fair amount of work per byte,
+         * the bus runs over a ribbon to the BTS board, and the board's 10k
+         * pull-ups are weak, so rise time and noise margin - not bandwidth -
+         * are the binding constraints. See BTS_I2C_SCL_HZ.
          */
-        .scl_speed_hz = 50000,
+        .scl_speed_hz = BTS_I2C_SCL_HZ,
     };
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_bus, &dev_cfg, &s_dev), TAG, "i2c dev");
 

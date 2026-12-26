@@ -11,6 +11,7 @@
 
 #include "bts_link.h"
 #include "bts_regs.h"
+#include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
@@ -21,11 +22,12 @@
 static const char *TAG = "led_strip";
 
 /*
- * 2.5 MHz: four SPI bits per WS2812B bit gives T0H = 400 ns and T1H = 800 ns,
- * both exactly nominal. See the header for why 3.333 MHz is not used.
+ * 3.2 MHz: four SPI bits per WS2812B bit, 312.5 ns each, 1.25 us per bit.
+ * APB 80 MHz / 25, so the rate is exact. See the header for why 2.5 MHz was
+ * replaced: its 400 ns zero-pulse read as a one on these parts.
  */
 #define LED_SPI_HOST        SPI3_HOST
-#define LED_SPI_HZ          (2500000)
+#define LED_SPI_HZ          (3200000)
 
 /* Two WS2812B bits per SPI byte; 24 bits of colour per LED. */
 #define LED_BYTES_PER_LED   12
@@ -64,6 +66,14 @@ typedef struct {
  * Written as RGB and reordered when encoded, unlike the C2000 tables which
  * were stored pre-swapped into GRB and needed a comment on every line
  * explaining that yellow only looked right by coincidence.
+ *
+ * These are HUES at full scale, not drive levels. Every one of them, and
+ * every pixel written for any state, passes through scale() in
+ * encode_pixel() - the single point where the brightness limit is applied -
+ * so at the 10% cap white drives 26/26/26 and amber 26/10/0. Keeping the
+ * table full-scale preserves each colour's channel ratios exactly; scaling
+ * the table by hand instead would round amber's green to nothing and make
+ * the limit something every new colour had to remember.
  */
 static const rgb_t C_OFF    = {   0,   0,   0 };
 static const rgb_t C_RED    = { 255,   0,   0 };
@@ -80,19 +90,38 @@ static volatile bool       s_blanked;
 static bool                s_ready;
 
 /*
- * One SPI byte carries two WS2812B bits: 0 -> 1000, 1 -> 1100.
+ * One SPI byte carries two WS2812B bits: 0 -> 1000, 1 -> 1110.
  * Indexed by those two bits, high bit first.
+ *
+ *   0: 312 ns high, 938 ns low
+ *   1: 938 ns high, 312 ns low
  */
 static const uint8_t k_pair[4] = {
     0x88,   /* 00 -> 1000 1000 */
-    0x8C,   /* 01 -> 1000 1100 */
-    0xC8,   /* 10 -> 1100 1000 */
-    0xCC,   /* 11 -> 1100 1100 */
+    0x8E,   /* 01 -> 1000 1110 */
+    0xE8,   /* 10 -> 1110 1000 */
+    0xEE,   /* 11 -> 1110 1110 */
 };
 
+/*
+ * Full-scale channel value -> drive level. The ONLY place brightness is
+ * applied, and every pixel goes through it.
+ *
+ * The hard ceiling is enforced here as well as in led_strip_init(): this is
+ * the line between a colour and the wire, so nothing that reaches the strip -
+ * a new state colour, a test pattern, a config that skipped init's clamp -
+ * can drive a channel above LED_STRIP_MAX_BRIGHTNESS.
+ *
+ * Rounded rather than truncated, so a non-zero component of a mixed colour
+ * does not vanish at low brightness and shift the hue.
+ */
 static inline uint8_t scale(uint8_t value)
 {
-    return (uint8_t)(((uint16_t)value * (uint16_t)s_cfg.brightness) / 255u);
+    uint16_t level = s_cfg.brightness;
+    if (level > LED_STRIP_MAX_BRIGHTNESS) {
+        level = LED_STRIP_MAX_BRIGHTNESS;
+    }
+    return (uint8_t)(((uint16_t)value * level + 127u) / 255u);
 }
 
 /* Encodes one pixel in WS2812B wire order: green, red, blue. */
@@ -107,6 +136,18 @@ static void encode_pixel(uint8_t *dst, rgb_t c)
             *dst++ = k_pair[(v >> (6 - pair * 2)) & 0x03u];
         }
     }
+}
+
+/*
+ * Position in the chain of the LED that shows `slot` (0-based).
+ *
+ * The strip runs backwards relative to the slots: LED 1, the first one after
+ * DIN, sits at slot 8 and LED 8 at slot 1. Kept in one place so the mapping
+ * cannot drift between the per-slot colours and the link-down flash.
+ */
+static inline int led_for_slot(int slot)
+{
+    return (LED_STRIP_COUNT - 1) - slot;
 }
 
 /*
@@ -212,6 +253,12 @@ static void render(uint32_t tick)
     for (int i = 0; i < LED_STRIP_COUNT; i++) {
         rgb_t c;
 
+#if LED_STRIP_TEST_MODE == 2
+        c = (rgb_t){ 255, 255, 255 };
+        (void)lit; (void)offline; (void)snap;
+        encode_pixel(&s_frame[led_for_slot(i) * LED_BYTES_PER_LED], c);
+        continue;
+#endif
         if (s_blanked) {
             c = C_OFF;
         } else if (offline || !snap.channel[i].valid) {
@@ -219,7 +266,12 @@ static void render(uint32_t tick)
         } else {
             c = colour_for(&snap.channel[i], tick);
         }
-        encode_pixel(&s_frame[i * LED_BYTES_PER_LED], c);
+        /*
+         * The strip is wired with its first LED at slot 8, so slot i drives
+         * pixel (COUNT - 1 - i): LED 1 shows slot 8 and LED 8 shows slot 1.
+         * The first pixel in the frame is the one nearest DIN.
+         */
+        encode_pixel(&s_frame[led_for_slot(i) * LED_BYTES_PER_LED], c);
     }
 
     spi_transaction_t tx = {
@@ -228,7 +280,7 @@ static void render(uint32_t tick)
     };
 
     /*
-     * Blocking, and deliberately so: at 2.5 MHz the frame takes 307 us and
+     * Blocking, and deliberately so: at 3.2 MHz the frame takes 240 us and
      * this task has nothing else to do. The reset latch needs MOSI low for
      * >50 us afterwards, which comes free - every symbol ends in a 0 bit, so
      * the line rests low between frames and the next refresh is 25 ms away.
@@ -260,6 +312,74 @@ void led_strip_resume(void)
     s_blanked = false;
 }
 
+/*
+ * Logs what the pad is actually doing, read back from the GPIO matrix and
+ * IO_MUX rather than from what was asked for. An SPI MOSI that never reaches
+ * the pin shows up here as the wrong function or as an input-only pad.
+ */
+static void report_pad(const char *when)
+{
+    gpio_io_config_t io = { 0 };
+    if (gpio_get_io_config((gpio_num_t)s_cfg.data_gpio, &io) != ESP_OK) {
+        ESP_LOGW(TAG, "%s: cannot read GPIO%d configuration", when, s_cfg.data_gpio);
+        return;
+    }
+    ESP_LOGW(TAG, "%s: GPIO%d level=%d  ie=%d oe=%d oe_by_periph=%d od=%d  "
+                  "pu=%d pd=%d  drive=%d  fun_sel=%d  sig_out=%d",
+             when, s_cfg.data_gpio, gpio_get_level((gpio_num_t)s_cfg.data_gpio),
+             (int)io.ie, (int)io.oe, (int)io.oe_ctrl_by_periph, (int)io.od,
+             (int)io.pu, (int)io.pd, (int)io.drv, (int)io.fun_sel, (int)io.sig_out);
+    /* sig_out 65 is VSPID, the SPI3 MOSI signal; 256 is plain GPIO output. */
+}
+
+#if LED_STRIP_TEST_MODE == 1
+/*
+ * Pin finder. The configured data pin toggles at about 1 Hz, and three other
+ * output-capable pins that nothing in the firmware uses toggle faster, so a
+ * scope or meter on the header can say which physical pin is which:
+ *
+ *   the data pin (GPIO25)   ~1 Hz
+ *   GPIO14                  ~2 Hz
+ *   GPIO26                  ~4 Hz
+ *   GPIO13                  ~8 Hz
+ *
+ * A pin that is silent while the others toggle points at that pin or its
+ * wiring, not at the firmware.
+ */
+static void pin_toggle_task(void *arg)
+{
+    (void)arg;
+    const struct { gpio_num_t pin; int every; } probe[] = {
+        { (gpio_num_t)s_cfg.data_gpio, 8 },   /* ~1 Hz  */
+        { GPIO_NUM_14,                 4 },   /* ~2 Hz  */
+        { GPIO_NUM_26,                 2 },   /* ~4 Hz  */
+        { GPIO_NUM_13,                 1 },   /* ~8 Hz  */
+    };
+    const int n = (int)(sizeof(probe) / sizeof(probe[0]));
+    int level[4] = { 0, 0, 0, 0 };
+
+    for (int i = 0; i < n; i++) {
+        gpio_reset_pin(probe[i].pin);
+        gpio_set_direction(probe[i].pin, GPIO_MODE_OUTPUT);
+        gpio_set_drive_capability(probe[i].pin, GPIO_DRIVE_CAP_3);
+        gpio_set_level(probe[i].pin, 0);
+    }
+    report_pad("pin finder, before first edge");
+    ESP_LOGW(TAG, "pin finder: GPIO%d ~1Hz, GPIO14 ~2Hz, GPIO26 ~4Hz, GPIO13 ~8Hz",
+             s_cfg.data_gpio);
+
+    for (uint32_t t = 1;; t++) {
+        for (int i = 0; i < n; i++) {
+            if ((t % (uint32_t)probe[i].every) == 0) {
+                level[i] ^= 1;
+                gpio_set_level(probe[i].pin, level[i]);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(60));
+    }
+}
+#endif
+
 esp_err_t led_strip_init(const led_strip_config_t *config)
 {
     ESP_RETURN_ON_FALSE(config != NULL, ESP_ERR_INVALID_ARG, TAG, "null config");
@@ -269,6 +389,19 @@ esp_err_t led_strip_init(const led_strip_config_t *config)
     if (s_cfg.refresh_ms == 0) {
         s_cfg.refresh_ms = 25;
     }
+    if (s_cfg.brightness > LED_STRIP_MAX_BRIGHTNESS) {
+        ESP_LOGW(TAG, "brightness %u exceeds the %u/255 current limit; clamped",
+                 (unsigned)s_cfg.brightness, (unsigned)LED_STRIP_MAX_BRIGHTNESS);
+        s_cfg.brightness = LED_STRIP_MAX_BRIGHTNESS;
+    }
+
+#if LED_STRIP_TEST_MODE == 1
+    ESP_LOGW(TAG, "LED TEST MODE 1: GPIO%d toggled at 1 Hz, SPI NOT started",
+             s_cfg.data_gpio);
+    s_ready = true;
+    return (xTaskCreate(pin_toggle_task, "led_toggle", 3072, NULL, 4, NULL) == pdPASS)
+               ? ESP_OK : ESP_ERR_NO_MEM;
+#endif
 
     /*
      * DMA-capable: spi_device_transmit() on a buffer in regular heap would
@@ -311,6 +444,7 @@ esp_err_t led_strip_init(const led_strip_config_t *config)
         spi_bus_free(LED_SPI_HOST);
         goto fail;
     }
+    report_pad("after SPI3 add_device");
 
     /*
      * One frame of darkness before the task starts. A WS2812B powers up with

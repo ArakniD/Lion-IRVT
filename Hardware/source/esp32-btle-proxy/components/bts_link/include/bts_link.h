@@ -83,6 +83,9 @@ typedef struct {
     bool     ready;
     bool     soft_start;
     bool     valid;            /* false until the first good read */
+    /* Polls in a row this slot's block failed or read as nonsense. Per slot,
+     * so one bad slot is one slot's problem - see check_safety(). */
+    uint32_t consecutive_errors;
 } bts_channel_state_t;
 
 /* Unit-wide state, refreshed by the poll task. */
@@ -118,8 +121,18 @@ typedef struct {
     uint8_t          slot_enable;
     uint8_t          group_size;
 
-    bool             online;           /* last poll cycle completed */
-    uint32_t         consecutive_errors;
+    /* The unit answered at least one read in the last cycle. NOT "every slot
+     * read back": that made one failing slot take the whole unit offline and
+     * fault every running test. Per-slot health is channel[].valid and
+     * channel[].consecutive_errors. */
+    bool             online;
+    uint32_t         consecutive_errors;  /* cycles in a row with no answer */
+
+    /* Why the C2000 last started - see bts_reset_cause_t - and its count of
+     * fault restarts since power-on. Read when the link comes up and every few
+     * seconds after. */
+    bts_reset_cause_t reset_cause;
+    uint32_t         reset_count;
     int64_t          last_poll_us;
 } bts_unit_status_t;
 
@@ -178,7 +191,52 @@ esp_err_t bts_link_init(const bts_link_config_t *config);
 /* Copies the current snapshot. Safe from any task. */
 void bts_link_get_snapshot(bts_snapshot_t *out);
 
+const char *bts_reset_cause_name(bts_reset_cause_t cause);
+/* The C2000's last start followed a fault, not a power-up or a reset pin. */
+static inline bool bts_reset_was_fault(const bts_unit_status_t *unit)
+{
+    return unit->reset_cause >= BTS_RESET_CPU1_HANG;
+}
+
 /* Single-register access. Both serialise on the bus mutex. */
+/*
+ * SLOT GROUPS
+ * -----------
+ * The MODE strap can tie slots together in groups of 2, 4 or 8, wired in
+ * parallel. Only the group's leader - its lowest slot - has a control loop
+ * and accepts commands; the others follow it. The leader's current settings
+ * are the GROUP TOTAL, which the C2000 divides by the number of ENABLED
+ * members, while voltages pass through undivided (parallel slots share one
+ * voltage).
+ *
+ * These helpers give the same answers the C2000 uses. A unit that has not
+ * answered yet reads as ungrouped, which is the conservative case: 1 member,
+ * so a current limit is never scaled up on a guess.
+ */
+uint8_t bts_group_size(const bts_unit_status_t *unit);
+uint8_t bts_group_leader(const bts_unit_status_t *unit, uint8_t slot);
+/* Enabled slots in `slot`'s group, never 0 - it is a divisor and a multiplier. */
+uint8_t bts_group_members(const bts_unit_status_t *unit, uint8_t slot);
+bool    bts_slot_is_follower(const bts_unit_status_t *unit, uint8_t slot);
+/* The same, from the latest snapshot. */
+uint8_t bts_link_group_members(uint8_t slot);
+
+/*
+ * Rewrites each group leader's channel in `snap` as the WHOLE GROUP: currents
+ * and the four charge/energy counters summed over the enabled members, and
+ * every member's latched trip (over-current, group disconnect, comparator)
+ * carried onto the leader. Voltage and temperature stay the leader's own.
+ *
+ * If any enabled member's read failed this cycle the leader is marked
+ * invalid rather than summed short: a total missing a member would read as a
+ * taper and could end a charge early.
+ *
+ * Followers are left as they are. bts_link_get_snapshot() never applies this;
+ * the test engine does, so every consumer of a slot's status - the panel,
+ * BLE, HTTP - sees a group as one slot on its leader.
+ */
+void bts_snapshot_group_totals(bts_snapshot_t *snap);
+
 esp_err_t bts_link_read_reg(uint16_t reg_addr, float *out_value);
 esp_err_t bts_link_write_reg(uint16_t reg_addr, float value);
 
@@ -190,7 +248,15 @@ esp_err_t bts_link_write_reg(uint16_t reg_addr, float value);
  */
 esp_err_t bts_link_read_block(uint16_t reg_addr, float *out_values, size_t count);
 
-/* Convenience wrappers over the settings block's mode register. */
+/*
+ * Convenience wrappers over the settings block's mode register.
+ *
+ * A STOP IS REMEMBERED UNTIL THE UNIT SHOWS IT. The poll task re-sends a stop
+ * whose write failed, or that left the slot still RUNNING, until the slot
+ * reads stopped or something starts it again. The return value is the first
+ * attempt's, so a caller that must report the outcome (an e-stop) still can;
+ * one that ignores it no longer leaves a slot driving on a lost write.
+ */
 esp_err_t bts_link_set_mode(uint8_t channel, uint32_t mode);
 esp_err_t bts_link_stop_channel(uint8_t channel);
 esp_err_t bts_link_stop_all(void);
@@ -236,7 +302,32 @@ typedef struct {
     float max_cell_temp;
 } bts_channel_limits_t;
 
-esp_err_t bts_link_set_limits(uint8_t channel, const bts_channel_limits_t *limits);
+/*
+ * Which direction the unit's single current pair is written for.
+ *
+ * The unit has ONE current pair per slot - I_MAX is the setpoint the
+ * converter regulates to and I_MIN the charge-termination taper - shared by
+ * both directions, latched by CPU1 when a mode word starts the slot. These are
+ * setpoints, not ceilings, so they have to be written for the direction that is
+ * about to run, not as a combined window of both:
+ *
+ *   BTS_LIMITS_CHARGE     I_MAX = charge_current_max, I_MIN = charge_current_min
+ *   BTS_LIMITS_DISCHARGE  I_MAX = discharge_current_max, I_MIN = 0
+ *   BTS_LIMITS_NEUTRAL    the currents are NOT written - for provisioning a
+ *                         slot that is not starting, so whatever was last
+ *                         written for a run stays until the next start
+ *
+ * Voltages are written in every case: V_MAX is the charge target and V_MIN the
+ * discharge cutoff, and each direction uses only its own one.
+ */
+typedef enum {
+    BTS_LIMITS_NEUTRAL = 0,
+    BTS_LIMITS_CHARGE,
+    BTS_LIMITS_DISCHARGE,
+} bts_limits_dir_t;
+
+esp_err_t bts_link_set_limits(uint8_t channel, const bts_channel_limits_t *limits,
+                              bts_limits_dir_t dir);
 
 /*
  * Calibration commands.

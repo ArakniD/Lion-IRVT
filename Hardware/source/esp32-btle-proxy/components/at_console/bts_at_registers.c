@@ -295,6 +295,8 @@ const bts_at_register_t BTS_AT_REGISTERS[] = {
     { "CVB2", "DCL_CV_B2", 1108, false },
     { "CVA1", "DCL_CV_A1", 1112, false },
     { "CVA2", "DCL_CV_A2", 1116, false },
+    { "RSTC", "ResetCause", 1120, true },
+    { "RSTN", "ResetCount", 1124, true },
 };
 
 const size_t BTS_AT_REGISTER_COUNT =

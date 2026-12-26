@@ -62,6 +62,21 @@ bool input_switch_is_down(void)
     return s_switch_down;
 }
 
+void input_debug_state(int *a, int *b, int *sw, int *key0, int *count)
+{
+    if (a)    *a    = (s_cfg.encoder_a_gpio >= 0) ? gpio_get_level(s_cfg.encoder_a_gpio) : -1;
+    if (b)    *b    = (s_cfg.encoder_b_gpio >= 0) ? gpio_get_level(s_cfg.encoder_b_gpio) : -1;
+    if (sw)   *sw   = (s_cfg.switch_gpio >= 0)    ? gpio_get_level(s_cfg.switch_gpio) : -1;
+    if (key0) *key0 = (s_cfg.key0_gpio >= 0)      ? gpio_get_level(s_cfg.key0_gpio) : -1;
+    if (count) {
+        int c = 0;
+        if (s_pcnt != NULL) {
+            (void)pcnt_unit_get_count(s_pcnt, &c);
+        }
+        *count = c;
+    }
+}
+
 bool input_wait_event(input_event_t *out, uint32_t timeout_ms)
 {
     if (out == NULL || s_queue == NULL) {
@@ -70,15 +85,55 @@ bool input_wait_event(input_event_t *out, uint32_t timeout_ms)
     return xQueueReceive(s_queue, out, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
 }
 
-static void post(input_event_type_t type, int32_t steps)
+static void post_rate(input_event_type_t type, int32_t steps, float rate_dps)
 {
-    const input_event_t ev = { .type = type, .steps = steps };
+    const input_event_t ev = { .type = type, .steps = steps, .rate_dps = rate_dps };
     /*
      * Drop rather than block: the UI is the only consumer and a full queue
      * means it is busy redrawing. Losing a detent is better than stalling
      * the input task, which would make the encoder feel dead.
      */
     (void)xQueueSend(s_queue, &ev, 0);
+}
+
+static void post(input_event_type_t type, int32_t steps)
+{
+    post_rate(type, steps, 0.0f);
+}
+
+/*
+ * Detent rate, for value acceleration.
+ *
+ * An exponential average of the instantaneous rate, so a burst of detents
+ * builds speed over a few clicks rather than on the first one - a single
+ * accidental flick then cannot jump an edited value by a decade. A pause
+ * longer than RATE_IDLE_MS resets it, so the next turn always starts fine.
+ *
+ * RATE_ALPHA sets how long acceleration takes to build. It was 0.4, so three
+ * or four quick detents reached full speed and the value leapt away under
+ * the operator's hand. At 0.15 a steady spin takes a dozen or so detents to
+ * reach the same estimate - roughly three times as long - and the gear
+ * thresholds in display.c accel_step() were raised to match.
+ */
+#define RATE_IDLE_MS        300
+#define RATE_ALPHA          0.15f
+
+static float   s_rate_dps;
+static int64_t s_last_detent_us;
+
+static float update_rate(int32_t detents, int64_t now_us)
+{
+    const int64_t gap_us = now_us - s_last_detent_us;
+    s_last_detent_us = now_us;
+
+    if (gap_us <= 0 || gap_us > (int64_t)RATE_IDLE_MS * 1000) {
+        s_rate_dps = 0.0f;
+        return 0.0f;
+    }
+    const float inst = (float)detents * 1e6f / (float)gap_us;
+    s_rate_dps = (s_rate_dps == 0.0f) ? inst
+                                      : s_rate_dps + RATE_ALPHA * (inst - s_rate_dps);
+    return s_rate_dps;
 }
 
 /*
@@ -104,6 +159,8 @@ static void input_task(void *arg)
     bool    key0_stable  = false;    /* KEY0 debounced state          */
     bool    key0_raw     = false;
     int64_t key0_since_us = 0;
+    int64_t key0_press_us = 0;
+    bool    key0_long_fired = false;
     for (;;) {
         /* ---- rotation ---- */
         int count = 0;
@@ -120,9 +177,10 @@ static void input_task(void *arg)
                 const int32_t detents = carry / INPUT_COUNTS_PER_DETENT;
                 if (detents != 0) {
                     carry -= detents * INPUT_COUNTS_PER_DETENT;
-                    post(detents > 0 ? INPUT_EVENT_ROTATE_CW
-                                     : INPUT_EVENT_ROTATE_CCW,
-                         detents > 0 ? detents : -detents);
+                    const int32_t mag = detents > 0 ? detents : -detents;
+                    post_rate(detents > 0 ? INPUT_EVENT_ROTATE_CW
+                                          : INPUT_EVENT_ROTATE_CCW,
+                              mag, update_rate(mag, esp_timer_get_time()));
                 }
             }
         }
@@ -177,7 +235,18 @@ static void input_task(void *arg)
                        (now - key0_since_us) >= (DEBOUNCE_MS * 1000LL)) {
                 key0_stable = raw_down;
                 if (raw_down) {
+                    key0_press_us = now;
+                    key0_long_fired = false;
                     post(INPUT_EVENT_KEY0_PRESS, 1);
+                }
+            }
+
+            if (key0_stable && !key0_long_fired) {
+                const uint32_t threshold = s_cfg.long_press_ms ? s_cfg.long_press_ms
+                                                               : DEFAULT_LONG_MS;
+                if ((now - key0_press_us) >= (int64_t)threshold * 1000LL) {
+                    key0_long_fired = true;
+                    post(INPUT_EVENT_KEY0_LONG_PRESS, 1);
                 }
             }
         }

@@ -34,12 +34,33 @@ extern "C" {
 #define CELL_MAX_MODELS     32
 #define CELL_MAX_CHEMISTRY  8
 
+/*
+ * User-defined models, stored in NVS alongside the built-ins.
+ *
+ * Twelve is the operator's ceiling, and short names only ("VTC6A" is about
+ * the longest), so the name is capped well under CELL_NAME_MAX. Each model is
+ * one ~80-byte blob in the 24 KB nvs partition, a negligible share of it.
+ *
+ * A custom model may not reuse a built-in model's name: the built-ins are the
+ * reference set, and a slot naming "VTC6" must always mean Sony's figures.
+ */
+#define CELL_CUSTOM_MAX         12
+#define CELL_CUSTOM_NAME_MAX    8   /* incl. NUL: 7 characters */
+
 typedef enum {
     CELL_CHEM_LCO = 0,   /* LiCoO2            */
     CELL_CHEM_LTO,       /* Li4Ti5O12         */
     CELL_CHEM_LFP,       /* LiFePO4           */
     CELL_CHEM_NMC,       /* LiNiMnCoO2        */
     CELL_CHEM_NCA,       /* LiNiCoAlO2        */
+    /*
+     * No chemistry: the whole unit envelope, 0-5 V, with the currents set
+     * directly. For bench work that no cell profile fits - a shorted-socket
+     * test at a 0 V cutoff, a supply, a load. Nothing about a cell protects
+     * it, so it is only ever as safe as the numbers dialled in. Appended so
+     * every existing chemistry keeps its number on the wire.
+     */
+    CELL_CHEM_NONE,
     CELL_CHEM_COUNT,
 } cell_chemistry_t;
 
@@ -55,7 +76,7 @@ typedef struct {
     float nominal_v;
     float charge_v_max;         /* CV target / absolute ceiling      */
     float discharge_v_min;      /* cutoff, the cell is empty here    */
-    float storage_v;            /* ~60% SoC resting voltage          */
+    float storage_v;            /* ~30% SoC resting voltage          */
     float default_charge_c;     /* C rate for charge                 */
     float default_discharge_c;  /* C rate for capacity discharge     */
     float charge_term_c;        /* CV taper cutoff, as a C rate      */
@@ -118,6 +139,23 @@ const cell_model_t *cell_model_at(size_t index);
 const cell_model_t *cell_model_find(const char *name);
 
 /*
+ * Custom models.
+ *
+ * cell_model_count()/cell_model_at() cover built-ins first, then the custom
+ * models in slot order, so every catalog reader - BLE, HTTP, the panel -
+ * lists them without knowing they are different.
+ *
+ * save() adds the model, or replaces the custom model of the same name. It
+ * fails with ESP_ERR_INVALID_ARG for a bad name or figures, ESP_ERR_NOT_ALLOWED
+ * for a built-in's name, and ESP_ERR_NO_MEM when all CELL_CUSTOM_MAX are used.
+ * delete() returns ESP_ERR_NOT_FOUND for a name that is not a custom model.
+ */
+size_t    cell_model_builtin_count(void);
+bool      cell_model_is_custom(const cell_model_t *model);
+esp_err_t cell_model_custom_save(const cell_model_t *model);
+esp_err_t cell_model_custom_delete(const char *name);
+
+/*
  * Resolves a slot configuration into a concrete parameter set.
  *
  * `model_name` may be NULL or empty, in which case `chem` and
@@ -137,7 +175,7 @@ esp_err_t cell_profile_resolve(cell_chemistry_t chem,
 /*
  * Converts a resolved profile into the BTS control-block limits.
  *
- * This is where the unit envelope is enforced: 0-5 V and +/-10 A per
+ * This is where the unit envelope is enforced: 0-5 V and +/-8 A per
  * channel, from BTS_UNIT_MAX_VOLTAGE_V / BTS_UNIT_MAX_CURRENT_A.
  */
 void cell_profile_to_bts_limits(const cell_resolved_profile_t *profile,

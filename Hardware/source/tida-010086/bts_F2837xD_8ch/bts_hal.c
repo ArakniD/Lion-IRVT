@@ -85,6 +85,7 @@ volatile uint32_t BTS_sysclkKHz      = 0U;       // derived SYSCLK in kHz
 
 volatile uint16_t BTS_ExAdcRxflag1 ;
 volatile uint16_t BTS_ExAdcRxflag2 ;
+volatile uint16_t BTS_loopRuns[2];
 
 #if(BUCK_DRV_EPWM_HR_ENABLED == true)
     volatile uint32_t ePWM[9] =
@@ -321,6 +322,151 @@ static void BTS_HAL_clockFailureHalt(void)
     }
 }
 
+//
+//=============================================================================
+// Fault response and reset reporting
+//=============================================================================
+//
+// CPU1 only: it owns the ePWMs and is the core whose watchdog resets the whole
+// device. This file is compiled for both, and an interrupt function is always
+// linked, so without the guard it drags all of this file into CPU2's image.
+//
+// A core that stops, or runs on bad measurements, must not leave eight
+// converters switching. driverlib's handlers for an illegal instruction, an
+// NMI and an unregistered interrupt all spin for ever, the watchdog was off,
+// and the ePWMs carry on at their last duty whatever the core is doing.
+//
+// Every fault now ends the same way: all outputs forced low, then a reset. A
+// CPU1 watchdog reset drives XRS, so both cores restart and every pin goes
+// high-impedance with its pull-up off; the LM5109B gate drivers pull their
+// own inputs down (100-500 kohm), so the stages stay off until CPU1 has them
+// again. Slots that were running come back PAUSED from F-RAM.
+//
+// THE CAUSE HAS TO OUTLIVE THE RESET. The boot ROM clears all RAM after a
+// watchdog reset, so it goes in IORESTOREADDR, which only a power-on reset
+// clears (TRM 3.3.3) and only a hibernate wake-up reads. 22 bits are usable:
+//
+//   21-16  signature   not the power-on value, 0x3F
+//   15-8   fault resets since power-on, stops at 255
+//   7-0    BTS_resetCause to report if the next reset is a watchdog reset
+//
+#ifdef CPU1
+#define BTS_SCRATCH_REG          (CPUSYS_BASE + SYSCTL_O_IORESTOREADDR)
+#define BTS_SCRATCH_SIGNATURE    0x002B0000UL
+#define BTS_SCRATCH_SIG_MASK     0x003F0000UL
+#define BTS_SCRATCH_COUNT_SHIFT  8U
+
+//
+// Switches every converter off and restarts the unit. Does not return.
+//
+// In RAM, so a fault in the flash does not take this with it. If even this
+// cannot run, the watchdog does the same job BTS_HAL_startWatchdog()'s
+// timeout later.
+//
+#pragma CODE_SECTION(BTS_HAL_failSafe, "ramfuncs")
+void BTS_HAL_failSafe(uint16_t cause)
+{
+    uint16_t ch;
+
+    DINT;
+    EALLOW;
+    for (ch = 0U; ch < 8U; ch++) {
+        HWREGH(EPWM1_BASE + ((uint32_t)ch * (EPWM2_BASE - EPWM1_BASE)) +
+               EPWM_O_TZFRC) = EPWM_TZ_FORCE_EVENT_OST;
+    }
+    HWREG(BTS_SCRATCH_REG) = (HWREG(BTS_SCRATCH_REG) & ~0xFFUL) | (uint32_t)cause;
+
+    //
+    // A wrong WDCHK value resets the device at once, with the watchdog on.
+    //
+    HWREGH(WD_BASE + SYSCTL_O_WDCR) = SYSCTL_WD_CHKBITS;
+    asm(" RPT #69 || NOP");
+    HWREGH(WD_BASE + SYSCTL_O_WDCR) = 0U;
+    for (;;) {
+        ;
+    }
+}
+
+#pragma CODE_SECTION(faultTrapISR, "ramfuncs")
+__interrupt void faultTrapISR(void)
+{
+    BTS_HAL_failSafe((uint16_t)eResetCpu1Crash);
+}
+
+#pragma CODE_SECTION(faultNmiISR, "ramfuncs")
+__interrupt void faultNmiISR(void)
+{
+    BTS_HAL_failSafe((uint16_t)eResetHardware);
+}
+
+//
+// Takes over the three driverlib handlers that spin. Called after the vector
+// table is filled; a later Interrupt_register() simply replaces an entry.
+//
+void BTS_HAL_installFaultHandlers(void)
+{
+    uint16_t i;
+
+    EALLOW;
+    for (i = 3U; i < 224U; i++) {
+        uint32_t vector = PIEVECTTABLE_BASE + (2UL * i);
+
+        if (HWREG(vector) == (uint32_t)Interrupt_defaultHandler) {
+            HWREG(vector) = (uint32_t)faultTrapISR;
+        }
+    }
+    HWREG(PIEVECTTABLE_BASE + ((INT_NMI >> 16U) * 2U))     = (uint32_t)faultNmiISR;
+    HWREG(PIEVECTTABLE_BASE + ((INT_ILLEGAL >> 16U) * 2U)) = (uint32_t)faultTrapISR;
+    EDIS;
+}
+
+//
+// Works out why the unit started, then arms the scratch register so that a
+// watchdog timeout nobody handled reports itself as a hang.
+//
+void BTS_HAL_latchResetCause(uint32_t *cause, uint32_t *count)
+{
+    uint32_t scratch = HWREG(BTS_SCRATCH_REG);
+    uint32_t resets  = SysCtl_getResetCause();
+    uint32_t n       = (scratch >> BTS_SCRATCH_COUNT_SHIFT) & 0xFFUL;
+
+    if ((scratch & BTS_SCRATCH_SIG_MASK) != BTS_SCRATCH_SIGNATURE) {
+        *cause = (uint32_t)eResetPowerOn;
+        n      = 0UL;
+    } else if ((resets & (SYSCTL_CAUSE_WDRS | SYSCTL_CAUSE_NMIWDRS)) != 0UL) {
+        *cause = scratch & 0xFFUL;
+        if (n < 0xFFUL) {
+            n++;
+        }
+    } else {
+        *cause = (uint32_t)eResetExternal;
+    }
+    *count = n;
+
+    SysCtl_clearResetCause(resets);
+
+    EALLOW;
+    HWREG(BTS_SCRATCH_REG) = BTS_SCRATCH_SIGNATURE |
+                             (n << BTS_SCRATCH_COUNT_SHIFT) |
+                             (uint32_t)eResetCpu1Hang;
+    EDIS;
+}
+
+//
+// INTOSC1 (10 MHz) / 512 / 4, 256 counts: 52 ms. Fed every 3 ms from A1.
+//
+// It stops counting while the debugger has CPU1 halted, so a breakpoint on
+// CPU1 does not reset the unit.
+//
+void BTS_HAL_startWatchdog(void)
+{
+    SysCtl_setWatchdogMode(SYSCTL_WD_MODE_RESET);
+    SysCtl_setWatchdogPrescaler(SYSCTL_WD_PRESCALE_4);
+    SysCtl_serviceWatchdog();
+    SysCtl_enableWatchdog();
+}
+#endif  // CPU1
+
 void BTS_HAL_setupDevice(void)
 {
     uint16_t attempt;
@@ -516,8 +662,9 @@ extern volatile uint32_t startup_enable;
 // U26 for ENABLE, S5 -> U27 for MODE; schematic XTIDA-010086E3 sheet 13).
 // Every encoder input has a 10k pull-up and a switch to ground, so an ON
 // switch drives its input LOW. EI is tied low and GS is not connected. The
-// three outputs A0..A2 arrive on GPIO57..59 (ENABLE) and GPIO54..56 (MODE),
-// and that 3-bit code, A2 A1 A0, is the index here.
+// three outputs A0..A2 arrive on GPIO46/58/59 (ENABLE) and GPIO54..56 (MODE),
+// and that 3-bit code, A2 A1 A0, is the index here. ENABLE A0 is on GPIO46
+// by a temporary jumper - GPIO57 never saw it; see BTS_EN_GPIO_PIN_0.
 //
 // The switches are not wired to the encoder in order: DIP 1-4 reach inputs
 // 3-0, reversed, and DIP 5-8 reach inputs 4-7. With the 148's inverted
@@ -1040,8 +1187,27 @@ void BTS_HAL_setupSyncBuckPwm(uint32_t EPWM_BASE)
     // Configure ePWM for count-up operation
     //
     EPWM_setTimeBaseCounter(EPWM_BASE, 0);
+    //
+    // The period is written to BOTH the active and the shadow register.
+    //
+    // In shadow mode a write lands only in the shadow, and the active TBPRD
+    // (reset value 0) picks it up when TBCTR passes zero. Slot 1 starts at
+    // zero, so it got its period at once. Slots 2-8 start at their phase
+    // offset (BTS_HAL_setupGroupPhase), and the master's sync reloads them
+    // there every period - so they never passed zero, their active period
+    // stayed 0, CTR=PRD never fired and the CMPA shadow never loaded. The loop
+    // wound up to 55% while the gates sat at the init compare. Seen on the
+    // bench 2026-10-15: EPWM2 TBCTR 1120 and 1194 against a 902 period,
+    // CMPCTL 0x0305 with both shadows full; slots 3-5 identical.
+    //
+    // Both registers, not just the active one: a direct write leaves the
+    // shadow at 0, and the next zero crossing copies that 0 back over the
+    // active period - which stopped every counter, slot 1 included.
+    //
+    EPWM_setPeriodLoadMode(EPWM_BASE, EPWM_PERIOD_DIRECT_LOAD);
     EPWM_setTimeBasePeriod(EPWM_BASE, BTS_DRV_EPWM_TBPRD);
     EPWM_setPeriodLoadMode(EPWM_BASE, EPWM_PERIOD_SHADOW_LOAD);
+    EPWM_setTimeBasePeriod(EPWM_BASE, BTS_DRV_EPWM_TBPRD);
     EPWM_setTimeBaseCounterMode(EPWM_BASE, EPWM_COUNTER_MODE_UP);
     EPWM_disablePhaseShiftLoad(EPWM_BASE);
 
@@ -1826,6 +1992,12 @@ void BTS_HAL_armTripZones(bool arm)
             // settling would otherwise fire the ISR the moment the signal is
             // unmasked, reporting an over-current that never happened.
             //
+            //
+            // The one-shot latch underneath (TZOSTFLG.DCAEVT1) is cleared too.
+            // Clearing TZFLG alone left it set, so a spike during the settle
+            // re-raised the flag the moment the zone was enabled.
+            //
+            EPWM_clearOneShotTripZoneFlag(epwmBase, EPWM_TZ_OST_FLAG_DCAEVT1);
             EPWM_clearTripZoneFlag(epwmBase,
                                    EPWM_TZ_FLAG_DCAEVT1 | EPWM_TZ_INTERRUPT);
             EPWM_enableTripZoneSignals(epwmBase, EPWM_TZ_SIGNAL_DCAEVT1);

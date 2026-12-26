@@ -55,12 +55,13 @@ not shift everything again.
 | **Settings** (RW) | 384 | 72 B (18 regs) | 18 | 384 – 959 |
 | **Unit** | 960 | — | 27 total | 960 – 1064 |
 | **Slot tuning** (RW) | 1068 | — | 13 total | 1068 – 1116 |
+| **Reset report** (RO) | 1120 | — | 2 total | 1120 – 1124 |
 
 Verified arithmetic: runtime ch7 ends at 383, immediately before the settings
 base; settings ch7 ends at 959, immediately before the unit base; the unit
 block ends at 1064, immediately before the tuning base.
 
-**Total 280 registers**, top address 1116 — the tuning block of §1.6 is part
+**Total 282 registers**, top address 1124 — the tuning block of §1.6 is part
 of the map, not an appendix to it.
 
 > **Revised 2026-09-22.** This document originally specified a 24-register
@@ -543,6 +544,10 @@ and only bits 22 and 23 now remain below the float32 ceiling.
 Eight WS2812B pixels, one per slot, driven by the **ESP32 proxy** over SPI3
 and refreshed every 25 ms. The C2000 no longer touches them.
 
+The chain runs in reverse: **LED 1, the first after DIN, is slot 8**, and LED 8
+is slot 1, so each pixel sits above its own slot. `led_for_slot()` in
+`led_strip.c` is the one place the mapping lives.
+
 #### The C2000 version never lit a pixel
 
 This is not a regression that was repaired — the function moved because it
@@ -584,12 +589,12 @@ from [`main.c`](../esp32-btle-proxy/main/main.c).
 
 | | |
 |---|---|
-| Bus | `SPI3_HOST` (VSPI), MOSI on **GPIO13** |
-| Clock | **2.5 MHz** — 80 MHz / 32 |
-| Encoding | four SPI bits per WS2812B bit: `1000` = 0, `1100` = 1 |
-| Frame | 12 bytes per LED, **96 bytes for all eight in one DMA transfer**, 307 us |
+| Bus | `SPI3_HOST` (VSPI), MOSI on **GPIO25** (no boot or JTAG role) |
+| Clock | **3.2 MHz** — 80 MHz / 25, 312.5 ns per SPI bit |
+| Encoding | four SPI bits per WS2812B bit: `1000` = 0 (312 ns high), `1110` = 1 (938 ns high) |
+| Frame | 12 bytes per LED, **96 bytes for all eight in one DMA transfer**, 240 us |
 | Refresh | FreeRTOS task `led_strip`, priority 4, 3072-byte stack, every 25 ms |
-| Brightness | 64/255, scaled linearly per channel |
+| Brightness | 13/255 (5%), scaled linearly per channel, and the driver's hard cap - indicators only, about 25 mA for the strip worst case. Off during a WiFi firmware update |
 
 **Neither SCLK nor CS is routed.** The WS2812B is a one-wire part and its
 clock is implicit in the bit pattern, so routing either would burn a pin to
@@ -600,14 +605,17 @@ on GPIO23/GPIO18 — VSPI's IO_MUX default pads — but reaches them through the
 GPIO matrix, so SPI3 was the genuinely free host. Sharing one host would let
 an LED frame stall a panel repaint and vice versa.
 
-**2.5 MHz, not the 3.333 MHz the commonly-cited article uses.** At 2.5 MHz an
-SPI bit is 400 ns, so `1000` gives T0H = 400 ns and `1100` gives T1H = 800 ns
-— both *exactly* the WS2812B's nominal widths, with the resulting 1600 ns slot
-well inside the 650–1850 ns the part tolerates. At 3.333 MHz the same `1100`
-symbol gives **T1H = 600 ns, under the 650 ns minimum for a logic 1**. That
-works on some strips and fails on others, which is the worst failure mode
-available here: intermittently wrong colours on a safety indicator. The
-deviation from the article is deliberate.
+**Why 3.2 MHz with `1000`/`1110`.** The two pulse widths sit clearly either
+side of the WS2812B's 450-600 ns sample point, and inside the datasheet's
+T0H 220-380 ns / T1H 580-1000 ns windows.
+
+The rate was **2.5 MHz** with `1000`/`1100` (T0H 400 ns, T1H 800 ns) until
+2026-10-15. On the bench every colour byte then decoded as 0xFF - each LED
+full white or a saturated primary, whatever the frame asked for, with the
+byte order and LED index still right. A WS2812B samples DIN roughly
+450-600 ns after the rising edge; a 400 ns zero, slowed further by the
+level shifter, was still high at that point and read as a one. The newer
+parts specify T0H at 220-380 ns for exactly this reason.
 
 **The reset latch comes free.** Every symbol ends in a 0 bit, so MOSI rests
 low between frames and the >50 us the part needs to latch is covered many
@@ -1092,9 +1100,55 @@ rule stands. It sets a flag; CPU1 acts on it.
 ### 4.4 Not a substitute for the trip system
 
 The watchdog is a supervision timeout measured in seconds. It is not, and must
-not be described as, over-current protection. Say so in the documentation:
-hardware over-current trips are currently disabled and the software check in
-`BTS_tripEpwm()` remains the only fast protection.
+not be described as, over-current protection. That is the software check in
+`BTS_tripEpwm()` at 9 A and the hardware comparators at 9.75 A.
+
+### 4.5 The C2000 watching itself
+
+The host watchdog answers "has the ESP32 gone?", and the answer is to carry on
+for 30 s. A fault on the C2000 is different: it is what regulates and protects
+the cells, so **every slot stops at once and waits for an operator**.
+
+| Fault | Noticed by | Within |
+|---|---|---|
+| CPU1's main loop or whole core stops | CPU1's hardware watchdog, fed only from A1 | 52 ms |
+| Illegal instruction, unhandled interrupt, NMI | the handlers `BTS_HAL_installFaultHandlers()` puts in place of driverlib's endless loops | at once |
+| A control loop stops getting new samples while a slot in its bank drives | `serviceWatchdog()`, every 3 ms | about 9 ms |
+| An ADS131M08 resets itself or loses its set-up while a slot in its bank drives | the same, from its STATUS word: the top byte must read 0 | about 9 ms |
+| CPU2's main loop or timer stops | `serviceCpu2Heartbeat()`; CPU2 beats 8 times a second | about 1 s |
+
+All of them end in `BTS_HAL_failSafe()`: force every ePWM's one-shot trip,
+record the cause, reset the device. A CPU1 watchdog reset restarts both cores
+and floats every pin; the LM5109B gate drivers pull their own inputs down, so
+the stages stay off through the restart. The unit is back on the link in about
+a second, and F-RAM brings the running slots back `PAUSED` + `RESTORED`. The
+ESP32 keeps each slot's place in its test, so a resume carries the test on.
+
+The cause survives because it is kept in `IORESTOREADDR`: the boot ROM clears
+all RAM after a watchdog reset, and only a power-on clears that register.
+
+Limits worth knowing:
+
+- The converter checks apply only while a stage is on, so an idle unit with a
+  dead converter stays up and can say so.
+- CPU2 is watched from its first beat. One that never starts does not restart
+  the unit for ever; with no host, nothing can be running.
+- **After any debugging, the unit does not come back by itself until it has been
+  power-cycled with the debug cable out.** CPU2's boot ROM halts for the
+  debugger, and the chip goes on believing one is attached after the cable is
+  pulled. CPU1 still switches the stages off and restarts; only CPU2, and so
+  the host link, stays down. The board is also powered from the ESP32's USB, so
+  a real power cycle means unplugging that too.
+
+Tested on hardware 2026-12-26 with `BTS_dbgInject`: both kinds of hang on each
+core and an illegal instruction with the unit idle; a CPU1 hang and stopped
+converter interrupts with a slot charging at 1 A; and a CPU2 hang with three
+test sequences charging at 2.6 A. Then without a debugger, after a power cycle
+and with the unit idle: a CPU1 hang, an illegal instruction and a CPU2 stop, one
+after another, each recovered unaided (0.4 s to 1.7 s without the link).
+
+Not tested: a fault at more than 2.6 A, a converter really resetting itself (its
+interrupts were stopped instead), and an NMI.
 
 ---
 

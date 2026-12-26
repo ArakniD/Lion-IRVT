@@ -54,8 +54,13 @@
 // block. Written once by the system builder and persisted in F-RAM.
 //
 #define NUM_TUNING_REGISTERS    (13)
+//
+// Reset report: 2 registers at 1120-1124, appended above the tuning block.
+//
+#define NUM_RESET_REGISTERS     (2)
 #define TOTAL_REGISTERS (NUM_RUNTIME_REGISTERS + NUM_SETTINGS_REGISTERS + \
-                         NUM_UNIT_REGISTERS + NUM_TUNING_REGISTERS)  // 280
+                         NUM_UNIT_REGISTERS + NUM_TUNING_REGISTERS + \
+                         NUM_RESET_REGISTERS)                        // 282
 
 // CAN bus configuration
 #define CAN_BITRATE 500000 // 500 kbps
@@ -455,7 +460,28 @@ typedef enum {
     eDCL_CV_B2 = 1108,
     eDCL_CV_A1 = 1112,
     eDCL_CV_A2 = 1116,
+    //
+    // Why the unit last started, and how many times the watchdog or a fault
+    // handler has restarted it since power-on. RO. See BTS_resetCause.
+    //
+    eResetCause = 1120,
+    eResetCount = 1124,
 } RegisterAddress;
+
+//
+// eResetCause. Every value from eResetCpu1Hang up is a fault: CPU1 switched
+// the power stages off and restarted both cores, and any slot that was running
+// is restored PAUSED, for an operator to resume.
+//
+typedef enum {
+    eResetPowerOn     = 0,
+    eResetExternal    = 1,   // reset pin, or the debugger
+    eResetCpu1Hang    = 2,   // nothing fed the watchdog
+    eResetCpu1Crash   = 3,   // illegal instruction, or an interrupt with no handler
+    eResetHardware    = 4,   // NMI: memory error, clock failure
+    eResetSensing     = 5,   // a driving slot's ADS131M08 stopped or lost its setup
+    eResetCpu2Lost    = 6,   // CPU2's heartbeat stopped
+} BTS_resetCause;
 
 //
 // Sub-blocks within a slot's settings region. The calibration group is 12
@@ -609,6 +635,11 @@ typedef struct {
 #define BTS_STATUS_BALANCING         19U
 #define BTS_STATUS_READY             20U
 #define BTS_STATUS_SOFT_START        21U
+//
+// Running below its set current because the input bus is at the edge of its
+// window - see serviceBusFoldback(). Not a fault, and it clears by itself.
+//
+#define BTS_STATUS_BUS_LIMITED       22U
 #define BTS_STATUS_END               BTS_STATUS_FINISHED
 #define BTS_STATUS_WD_TRIPPED        17U  /* paused by the host watchdog   */
 #define BTS_STATUS_RESTORED          18U  /* paused by a FRAM boot restore */
@@ -960,6 +991,7 @@ typedef struct {
 typedef struct {
     uint32_t wdPauseSeq;     // bumped once per watchdog expiry
     uint32_t restoreFlags;   // 3 bits per slot: BTS_STATE_F_* << (ch * 3)
+    uint32_t heartbeat;      // 8 Hz while CPU2's main loop AND timer both run
 } BTS_supervision;
 
 //
@@ -971,11 +1003,37 @@ typedef struct {
 #define BTS_STATE_FLAGS_SHIFT(ch)  ((uint16_t)(ch) * 4U)
 #define BTS_STATE_FLAGS_MASK       0xFUL
 
-// CPU2 -> CPU1 single register mailbox. Lives in CPU2TOCPU1RAM.
+// CPU2 -> CPU1 register-write queue. Lives in CPU2TOCPU1RAM.
+//
+// IT WAS A SINGLE MAILBOX, AND IT DROPPED WRITES. CPU2 posts on every host
+// write, CPU1 drains in its 200 Hz B3 task - up to 15 ms later - and a post
+// that found the previous one not yet taken was simply skipped. The ESP32
+// writes limits and then a mode 30 ms apart, so a slow drain lost the MODE:
+// a resume on 2026-11-12 reached registers[] (eChMode read 16) and never
+// reached modeCallback(), and the slot stayed paused.
+//
+// Now a ring. CPU2 alone writes entries[] and head; CPU1 alone writes tail,
+// which lives in CPU1TOCPU2RAM (ipcAck) to keep the single-writer rule. The
+// IPC flag only wakes CPU1 - the ring is the record. Sixteen entries is far
+// more than any burst a host sends between two B3 passes.
+//
+#define BTS_IPC_QUEUE_LEN   16U
+
 typedef struct {
     uint16_t  regAddr;   // index into registers[], i.e. byte address / 4
     float32_t value;
+} BTS_ipcEntry;
+
+typedef struct {
+    BTS_ipcEntry       entries[BTS_IPC_QUEUE_LEN];
+    volatile uint16_t  head;     // next slot CPU2 writes; CPU2 only
+    volatile uint16_t  dropped;  // posts refused because the ring was full
 } BTS_ipcMessage;
+
+// CPU1's side of the ring: how far it has consumed. In CPU1TOCPU2RAM.
+typedef struct {
+    volatile uint16_t  tail;
+} BTS_ipcAck;
 
 // CPU1 -> CPU2 status and measurement block. Lives in CPU1TOCPU2RAM.
 // Single writer (CPU1), single reader (CPU2). seq is incremented after a
@@ -999,6 +1057,8 @@ typedef struct {
     uint32_t  slotMode;                  // mirrors eSlotMode,   0-7
     uint32_t  slotEnable;                // mirrors eSlotEnable, 0-7
     uint32_t  groupSize;                 // mirrors eGroupSize,  1/2/4/8
+    uint32_t  resetCause;                // mirrors eResetCause, BTS_resetCause
+    uint32_t  resetCount;                // mirrors eResetCount
     //
     // ADS131M08 engineering values, mirrors eChX_SenseVoltage/SenseCurrent.
     //
@@ -1087,6 +1147,36 @@ typedef struct
     /* Set to 2 to enforce updating and save to EEPROM */
     uint16_t  pendingUpdate;
 
+    /*
+     * Soft stop. A planned stop does not cut the gates while the converter
+     * is carrying current: it ramps the reference down to zero, lets the
+     * loop settle there, and only then drops enable_logic. stopRamp_pu is
+     * the fraction of the setpoint still applied, 1.0 when running, and
+     * stopDwell counts the settled passes. stopPending is the request, set
+     * by slotSoftStop() and consumed by serviceSoftStop(). CPU1-local - not
+     * in message RAM.
+     */
+    float32_t stopRamp_pu;
+    uint16_t  stopDwell;
+    uint16_t  stopPending;
+
+    /*
+     * Soft START, the mirror of the above. A start or a resume sets
+     * startRamp_pu to 0.0 and serviceSoftStart() raises it to 1.0 over
+     * BTS_SOFT_START_RAMP_MS, so the CC reference climbs from zero to the
+     * setpoint instead of stepping onto it. CPU1-local - not in message RAM.
+     */
+    float32_t startRamp_pu;
+
+    /*
+     * Set by BTS_updateReference() on the pass a starting slot would have
+     * been released, which it holds tripped instead; the release follows on
+     * the next pass. The extra ~3 ms lets the control ISR write the new seed
+     * duty into the PWM compares while the gates are still forced off - see
+     * BTS_tripEpwm(). Cleared whenever the stage is disabled.
+     */
+    uint16_t  releaseArmed;
+
 }BTS_userInput;
 
 typedef struct
@@ -1139,6 +1229,7 @@ typedef struct
 //   settings  18 regs/slot  eCh0_Mode    .. eCh7_VoutOffset_V
 //   unit      27 regs total eChargeDisableV .. eCalTemp_C
 //   tuning    13 regs total eDCL_CC_B0      .. eDCL_CV_A2   (unit-wide, RW)
+//   reset      2 regs total eResetCause     .. eResetCount  (RO)
 //
 // The tuning block has no per-slot stride and is indexed by
 // BTS_TUNING_BASE_ADDR rather than through a BASE(ch) macro.
@@ -1345,6 +1436,7 @@ extern volatile CAN_data               canData[NUM_CHANNELS];
 extern volatile BTS_cpu1Status         cpu1Status;
 extern volatile uint32_t               startup_mode;
 extern volatile uint32_t               startup_enable;
+extern volatile BTS_ipcAck             ipcAck;
 
 // Access tables (in flash, compiled into both cores):
 extern const RegisterConfig     regConfig[TOTAL_REGISTERS];

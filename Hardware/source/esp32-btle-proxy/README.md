@@ -18,9 +18,9 @@ a GATT service (for a Web Bluetooth UI) and a JSON HTTP API.
 | Flash | 4 MB |
 | Programming port | COM6 (Silicon Labs CP210x) |
 | BTS link | I2C controller, SDA = GPIO21, SCL = GPIO22, **50 kHz** (see below) |
-| Status panel | ST7789 on SPI2/HSPI, MOSI = GPIO23, SCK = GPIO18, CS = GPIO19 (external 10 k pull-up), DC = GPIO16, RST = GPIO17, BL = GPIO4 |
-| Slot LEDs | 8x WS2812B on SPI3/VSPI, DIN = GPIO13 |
-| Encoder | A = GPIO32, B = GPIO27, switch = GPIO33 |
+| Status panel | ST7789 240x320, run as 320x240 landscape (rotated 90 degrees CCW), on SPI2/HSPI, MOSI = GPIO23, SCK = GPIO18, CS = GPIO19 (external 10 k pull-up), DC = GPIO16, RST = GPIO17, BL = GPIO4 |
+| Slot LEDs | 8x WS2812B on SPI3/VSPI, DIN = GPIO25 (no boot or JTAG role), chained in reverse (LED 1 = slot 8) |
+| Encoder | A = GPIO32, B = GPIO26, switch = GPIO33 |
 | KEY0 button | GPIO34 (input only, pulled up on the LCD board) |
 | BTS address | `0x50` |
 | Unit envelope | 0–5 V and ±10 A per channel, 8 channels |
@@ -30,16 +30,24 @@ proxy can outlive a BTS power cycle, so at startup it cannot know what the
 unit is doing and must not assume the channels are idle. The one exception is
 a slot the BTS reports `PAUSED` — see the watchdog and pause section below.
 
-### The I2C link runs at 50 kHz
+### The I2C link runs at 150 kHz — on a board with the extra pull-ups
 
-`main.c` asks for 100 kHz, but `bts_link.c` sets the device to **50 kHz**,
-and that is what runs. The BTS board pulls the bus up with only 10 kΩ, over a
-ribbon, so rise time — not bandwidth — is the limit: at 100 pF a 10 k
-pull-up takes ~850 ns to rise, against the 1000 ns standard mode allows. The
-ESP32's internal pull-ups are enabled as well. A poll cycle is nine
-transactions, so 50 kHz costs nothing that matters.
+`main.c` asks for 100 kHz, but `bts_link.c` sets the device to **150 kHz**
+(`BTS_I2C_SCL_HZ`), and that is what runs.
 
-At start-up the link tries 50 kHz and 10 kHz, in both pin orders, before
+**This needs a hardware change.** The BTS board pulls SDA and SCL up with
+10 kΩ, over a ribbon. On 2026-11-12 a **4.7 kΩ resistor was added in
+parallel with each**, giving 3.2 kΩ per line. Before that the link ran at
+50 kHz and, with cells fitted and converters switching, still returned
+corrupt reads — values from the wrong registers and flickering status flags.
+The stiffer pull-ups cured it: they rise in ~270 ns at 100 pF instead of
+~850 ns and take three times the coupled noise to disturb.
+
+**On an unmodified board, set `BTS_I2C_SCL_HZ` back to 50000** — at 10 kΩ the
+edges do not make 150 kHz. The ESP32's internal pull-ups are enabled as well.
+A poll cycle is nine transactions, about 30 ms at 150 kHz.
+
+At start-up the link tries the configured speed and 10 kHz, in both pin orders, before
 falling back to the configured pins, so a swapped SDA/SCL or a marginal
 harness still comes up. After any failed transfer the bus is reset
 (`bus_recover()`), and the poll task does **not** scan the bus while the link
@@ -129,9 +137,14 @@ poll issues nothing but reads, so a BTS build that reloads only in
 mode command, however healthily the proxy is polling. Verify it against the
 I2C target read path, not just the write path, before trusting a long run.
 
-It is **not** over-current protection. Hardware over-current trips are
-disabled on this build and the software check in `BTS_tripEpwm()` remains the
-only fast protection.
+It is **not** over-current protection. That is the software check in
+`BTS_tripEpwm()` at 9 A and the unit's hardware comparators at 9.75 A.
+
+The opposite case, a fault on the **unit** itself, stops every slot at once.
+The unit restarts, the running slots come back paused, and an operator resumes
+them. `unit.reset_cause` and `unit.fault_restarts` in `GET /api/status`, the
+last line of `AT+SYSINFO?` and the panel's header say what happened. See
+`Docs/supervision-and-state-design.md` §4.5.
 
 The timeout is readable and writable at `eHostWatchdog_s` (1196) and appears
 in `GET /api/status` as `unit.watchdog_timeout_s`. Writing 0 disables it,
@@ -185,8 +198,8 @@ solved on the BTS side; the **host-commanded reset** half is not:
 elapsed time at the 250 ms poll and does not lose a partial interval at the
 ends of a run. The BTS's own counters are read
 each poll and reported beside it (`bts_raw` in the result JSON, `bts` in the
-slot status) so the two can be compared. `try_reset_bts_accumulators()` still
-issues the write for a future build that makes the registers writable.
+slot status) so the two can be compared. They are read-only to a host, so
+nothing here tries to zero them.
 
 For a slot the BTS is holding paused, the **BTS's** counters are the ones
 reported: the run may predate this boot entirely, and where both exist the
@@ -261,6 +274,7 @@ IDLE
  ├─ DISCHARGE_REST  5 min settle, then record the true rested end voltage
  ├─ RECHARGE        only when auto_recharge_to_shipping is set: put back
  │                  shipping_pct of the mAh just removed, by coulomb count
+ │                  (default 30%, the safe shipping and storage level)
  └─ COMPLETE
 ```
 
@@ -270,6 +284,54 @@ state including `IDLE`, when the unit reports the slot paused — a watchdog
 timeout, or a run restored from F-RAM at boot. That is not a fault and not an
 idle slot: starting or reconfiguring it is refused until an operator resumes
 or aborts it.
+
+### A restart of this board does not end a test
+
+Every run is checkpointed to flash (the `results` partition) at each phase
+change and every two minutes. The C2000 does the regulating, so it carries on
+through a reset here, keeps its own limits and goes on counting. At boot, a
+slot with a checkpoint is left alone until the unit says what it is doing:
+
+| The slot is | What happens |
+|---|---|
+| running, or paused, in the right direction | the phase carries on, with the mAh the unit counted meanwhile added. A pause still needs an operator |
+| ended by the unit | the phase finishes normally |
+| resting, at the same voltage | the rest carries on |
+| resting, at another voltage | `ABORTED` - the cell was changed |
+| stopped, when it should be running | `BTS_STOPPED` fault |
+
+A board that is down for more than the 30 s host watchdog comes back to paused
+slots. A run restored five times without lasting two minutes is dropped, in
+case it is what causes the resets. A slot with no checkpoint is stopped at
+boot, as before.
+
+### Direct runs
+
+`test_engine_run_direct()` starts a bare charge or discharge with no test
+sequence - what the front panel's Run mode > Charge / Discharge does. The slot
+goes to `DIRECT` (state 11), and the engine supervises it exactly as it does a
+test phase: temperature, over-current, trips, the unit's input window and the
+time limit all fault it. That supervision is not optional - **the C2000
+enforces no temperature limit of its own**, it treats cell temperature as
+advisory - so a run that bypassed the engine would have none.
+
+A direct run ends when the BTS terminates it, at the voltage limit, or on a
+stop (`test_engine_abort()`), and goes back to `IDLE` without recording a
+result. It is refused on a slot that is unconfigured, busy, faulted, tripped,
+paused, disabled, a group follower or calibrating. A paused slot is refused
+because writing RUN to it would be a resume, and resuming is an operator's
+decision with its own command.
+
+### Cell overrides
+
+`slot_config_t` carries direct overrides for the charge and cutoff voltages,
+the three currents and the temperature limit, set from the front panel. 0
+means "use the chemistry or model value". They can only be **more
+conservative** than the cell: `test_engine_resolve()` bounds the charge
+voltage and temperature limit by the cell's own, and the cutoff from below.
+`test_engine_configure()` drops them whenever the chemistry or model changes,
+whichever interface made the change. BLE configuration writes zero them; HTTP
+keeps them, since it starts from the stored config.
 
 The recharge target is a percentage of **what this test actually removed**,
 not of the datasheet capacity, so an aged cell still lands at the right state
@@ -305,6 +367,12 @@ the normal case.
 
 Chemistries: **LCO, LTO, LFP, NMC, NCA**.
 
+Default rates: **NMC charges at 1C and discharges at 3C**, so a 2500 mAh
+cell runs 2.5 A in and 7.5 A out and a 3000 mAh cell 3 A in and 8 A out
+(its 9 A 3C capped at the unit's 8 A). **Every chemistry ends a charge at
+10% of nominal capacity** - 0.25 A for a 2500 mAh cell. A rate typed on the
+panel or sent as a C-rate still wins over these.
+
 LTO is the outlier and is worth checking if something looks wrong: 2.4 V
 nominal, 2.8 V max, **1.5 V** cutoff, and it tolerates sub-zero charging.
 A NMC-shaped assumption would cut it off at 2.5 V and report roughly half
@@ -326,9 +394,46 @@ a site can retune a cutoff without a firmware build.
 
 ---
 
+## Front panel
+
+A 320x240 landscape ST7789 and the rotary encoder make the tester usable with
+no client at all. `components/display/display.c` describes the screens: the
+slot table, the menu pane, the settings editor and the fault dialog. The
+operator's guide is [`Docs/README.md`](../Docs/README.md) "Reading the
+display".
+
+**Rotation is done by the controller**, through MADCTL
+(`esp_lcd_panel_swap_xy()` and `esp_lcd_panel_mirror()`), so every coordinate
+in the UI is plain landscape. `rotation` in `main.c` is quarter turns
+counter-clockwise; the boot self-test puts a white square in the top-left
+corner and "DISPLAY OK" along the long edge, so a wrong value is obvious.
+Upside down: use 3 instead of 1. Back to front: set `mirror`.
+
+**Drawing is band by band**, 26 rows at a time: a 320x240 framebuffer is
+150 kB against about 89 kB free with BLE and WiFi up. Two band buffers
+alternate, because `esp_lcd_panel_draw_bitmap()` returns before the DMA has
+read the pixels; the colour-transfer callback releases a buffer before it is
+drawn into again. 33 kB of DMA-capable RAM in all.
+
+**KEY0 is also the e-stop.** A short press returns to the slot list; holding it
+posts `INPUT_EVENT_KEY0_LONG_PRESS`, which calls `test_engine_abort_all()`: every
+channel is stopped on the unit and every engine test or direct run is ended. It
+works from any menu and while the panel is on the waiting or calibration screen,
+which otherwise discard input. It stops everything, does not clear faults, and
+reports "STOP FAILED" if the converter stop could not reach the unit - which is
+why `abort_all` returns the stop's result rather than the engine's bookkeeping.
+It is a software stop over I2C, not a hardware one.
+
+**Encoder acceleration** comes from `input.c`, which reports a smoothed
+detents-per-second rate with every rotation. Slow turns step 1 mV or 1 mA;
+faster turns step 10, 100 and 1000. A pause of 300 ms resets it, so every new
+turn starts fine.
+
 ## Slot indicators
 
-Eight WS2812B pixels, one per BTS slot, are driven from this firmware —
+Eight WS2812B pixels, one per BTS slot, chained in reverse - LED 1, the first
+after DIN, is slot 8 (`led_for_slot()` in `led_strip.c`) - are driven from
+this firmware —
 `components/led_strip/`, one `SPI3_HOST` transfer every 25 ms from a FreeRTOS
 task at priority 4. Colour comes from `bts_link_get_snapshot()`, so the
 indicators ride on the poll that was already running and there is nothing to
@@ -351,23 +456,28 @@ GPIO23/GPIO18 — VSPI's IO_MUX default pads — but reaches them through the GP
 matrix, so SPI3 was the genuinely free host. Sharing one would let an LED frame
 stall a panel repaint and vice versa.
 
-**Four SPI bits per WS2812B bit at 2.5 MHz** (80 MHz / 32, so one SPI bit is
-400 ns): `1000` is a 0, `1100` is a 1, landing both symbols on the part's exact
-nominal widths with a 1600 ns slot well inside the 650–1850 ns it tolerates.
-Two WS2812B bits pack into one SPI byte, so the whole eight-LED frame is 96
-bytes in a single 307 us DMA transfer, and MOSI rests low afterwards — which
-covers the 50 us reset latch for free. The rate is a deliberate departure from
-the commonly-cited **3.333 MHz**, where the same `1100` symbol gives
-T1H = 600 ns, *below* the 650 ns minimum for a logic 1. That works on some
-strips and fails on others, which on a safety indicator is the worst failure
-mode available.
+**Four SPI bits per WS2812B bit at 3.2 MHz** (80 MHz / 25, so one SPI bit is
+312.5 ns and a WS2812B bit is 1.25 us): `1000` is a 0 at 312 ns high, `1110`
+is a 1 at 938 ns high - clearly either side of the part's ~450-600 ns sample
+point. Two WS2812B bits pack into one SPI byte, so the whole eight-LED frame
+is 96 bytes in a single 240 us DMA transfer, and MOSI rests low afterwards,
+which covers the reset latch for free.
 
-**The encoder's B channel moved from GPIO13 to GPIO27** to free the MOSI pin.
-GPIO14 was the other candidate and was rejected: it is MTMS, and a JTAG pin on
-the encoder would make the box awkward to debug later. GPIO27 carries no
-strapping or JTAG role. A and the switch have since moved off GPIO15 and GPIO2,
-which are strapping pins, to GPIO32 and GPIO33. Full pin map:
-[`Docs/esp32-hardware-connections.md`](../Docs/esp32-hardware-connections.md).
+The rate was **2.5 MHz** with `1000`/`1100` (T0H 400 ns, T1H 800 ns) until
+2026-10-15. On the bench every colour byte then decoded as 0xFF - each LED
+full white or a saturated primary, whatever the frame asked for, with the
+byte order and LED index still right. A WS2812B samples DIN roughly
+450-600 ns after the rising edge; a 400 ns zero, slowed further by the
+level shifter, was still high at that point and read as a one. The newer
+parts specify T0H at 220-380 ns for exactly this reason.
+
+**The pins have moved several times, for bench reasons.** The encoder's B channel
+went from GPIO13 to GPIO27 to free the MOSI pin, then to GPIO26 because the
+GPIO27 pad never saw an edge. The LED strip's DIN went from GPIO13 to GPIO12,
+GPIO14 and finally GPIO25: a PCB layout error forced the first move, GPIO12 is a
+boot strapping pin, and GPIO14 gave no drive on the bench. A and the switch
+moved off GPIO15 and GPIO2, which are strapping pins, to GPIO32 and GPIO33. Full
+pin map and the reasons: [`Docs/esp32-hardware-connections.md`](../Docs/esp32-hardware-connections.md).
 
 ### What it costs
 
@@ -494,6 +604,14 @@ SoftAP stays up either way, so a tester whose site network changed is still
 reachable. The AP is open by default — a WPA2 key baked into shipped firmware
 is not a security boundary; the bench network is.
 
+**WiFi is switched off while a Bluetooth client is connected**, to save power.
+Home Assistant or the phone app already has every register and command over
+Bluetooth, so the HTTP API is not needed meanwhile. The proxy checks once a
+second; when the client disconnects, WiFi comes back on as it was started -
+the SoftAP and any saved network included. Added 2026-11-17 after the ESP32
+browned out every ~35 s on a marginal 5V rail. To reach the setup page or
+update over WiFi, disconnect the Bluetooth client first.
+
 ### Joining a network from the setup page
 
 Join the `BTS-Tester` access point and browse to `http://192.168.4.1/`. The
@@ -561,11 +679,20 @@ another ESP-IDF project, or not an app at all (a bootloader or partition table
 posted by mistake) is refused from its first 288 bytes, before a megabyte goes
 over the air. The whole image is then hash-checked before the boot slot moves.
 
-**An update is refused while any slot is running** (`409`). The restart stops
-every slot that is not paused — `test_engine_init()` has to, since a freshly
-booted proxy cannot know what an unheld channel is doing — so an update in the
-middle of a shift would end every test. Pause or finish them first, or add
-`?force=1` to the URL if you mean it.
+**Power: update with USB or a solid 5V supply connected.** On the backup cell
+alone an upload browns the ESP32 out a few seconds in. Before writing anything
+the update blanks the slot LEDs and stops every slot to shed load; both come
+back with the restart.
+
+**Register writes to the unit are paced 30 ms apart** (`BTS_WRITE_GAP_MS` in
+`bts_link.c`). The C2000 drops a host write that arrives while CPU1 is still
+handling the previous one, and a slot start written straight after its limits
+was the one lost - the slot never ran. See `ToDo/09`. A start the unit still
+has not acted on after a second is re-sent once.
+
+**An update is refused while any slot is running** (`409`). It ends every test,
+because it stops the slots itself to shed load before writing. Pause or finish
+them first, or add `?force=1` to the URL if you mean it.
 
 ### What the key is, and is not
 

@@ -3,5 +3,5 @@ idf_component_register(
          "bts_at_registers.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
-    REQUIRES bts_link driver esp_driver_uart
+    REQUIRES bts_link test_engine driver esp_driver_uart
 )

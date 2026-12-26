@@ -180,11 +180,11 @@ Each element of `slots`:
 | Key | Type | Meaning |
 |---|---|---|
 | `slot` | 0–7 | Slot index |
-| `state` | string | `IDLE`, `CHECK_REST`, `CHARGE`, `REST`, `DISCHARGE`, `DISCHARGE_REST`, `RECHARGE`, `COMPLETE`, `FAULT`, `ABORTED` |
-| `fault` | string | `NONE`, `OVER_TEMP`, `UNDER_TEMP`, `OVER_CURRENT`, `CMPSS_TRIP`, `GPIO_TRIP`, `TIMEOUT`, `BTS_OFFLINE`, `UNIT_STATE`, `NO_CELL`, `CELL_REVERSED`, `COMMS` |
+| `state` | string | `IDLE`, `CHECK_REST`, `CHARGE`, `REST`, `DISCHARGE`, `DISCHARGE_REST`, `RECHARGE`, `COMPLETE`, `FAULT`, `ABORTED`, `BTS_PAUSED`, `DIRECT`. `DIRECT` is a bare charge or discharge started from the front panel, supervised but with no test sequence |
+| `fault` | string | `NONE`, `OVER_TEMP`, `UNDER_TEMP`, `OVER_CURRENT`, `CMPSS_TRIP`, `GPIO_TRIP`, `TIMEOUT`, `BTS_OFFLINE`, `UNIT_STATE`, `NO_CELL`, `CELL_REVERSED`, `COMMS`, `OVER_VOLTAGE`, `DISCONNECT`, `BTS_STOPPED` (the unit stopped the slot without ending the run) |
 | `configured` | bool | A cell profile has been applied |
-| `voltage_v` | float, 3 dp | Cell volts, **12-bit internal ADC** (register `eChX_CellVoltage`) |
-| `current_a` | float, 3 dp | Cell amps, same path. Negative = discharge |
+| `voltage_v` | float, 3 dp | Cell volts, **16-bit ADS131M08** (register `eChX_SenseVoltage`) |
+| `current_a` | float, 3 dp | Cell amps, same path (`eChX_SenseCurrent`). Negative = discharge |
 | `temp_c` | float, 1 dp | Cell temperature, from the ADS1119 converters |
 | `live_mah` / `live_mwh` | float, 1 dp | ESP32-integrated charge and energy for the current phase |
 | `progress` | float, 3 dp | 0..1 and beyond |
@@ -253,11 +253,22 @@ not as an HTTP error.
 
 | Value | Meaning |
 |---|---|
-| 0 | `INPUT_LOW_CHARGE_DISABLED` — input below `eChargeDisableV` (default 9.0 V). **No slot will start.** |
-| 1 | `INPUT_LOW_CHARGE_RESTRICTED` — below `eChargeRestrictV` (default 10.0 V); charge refused |
+| 0 | `INPUT_LOW_CHARGE_DISABLED` — input below `eChargeDisableV` (default 12.8 V). **No slot will start.** |
+| 1 | `INPUT_LOW_CHARGE_RESTRICTED` — at or below `eChargeRestrictV` (default 13.0 V); charging slots run at reduced current |
 | 2 | `INPUT_OK` |
-| 3 | `INPUT_HIGH_DISCHARGE_RESTRICTED` — above `eDischargeRestrictV` (default 15.0 V); discharge refused |
-| 4 | `INPUT_HIGH_DISCHARGE_DISABLED` — above `eDischargeDisableV` (default 16.0 V) |
+| 3 | `INPUT_HIGH_DISCHARGE_RESTRICTED` — at or above `eDischargeRestrictV` (default 16.4 V); discharging slots run at reduced current |
+| 4 | `INPUT_HIGH_DISCHARGE_DISABLED` — above `eDischargeDisableV` (default 16.8 V); discharging slots are stopped |
+
+**Near a restrict limit the unit folds back; it does not stop.** Discharging
+slots push energy onto the input bus. As the bus comes within 0.1 V of
+`eDischargeRestrictV`, every discharging slot gives up the same share of its
+current and the bus is held there. Charging slots do the same at
+`eChargeRestrictV`. The affected slots set status bit 22, `BUS_LIMITED`. Only
+the *disable* limits stop a slot or refuse a start. Before 2026-12-26 the
+restrict limits stopped every slot at once, with no fault bit.
+
+The defaults suit the 48P4S lithium-ion bank on the bench's input. All four are
+stored in F-RAM about when they are written, as long as they are in order.
 
 #### 1.3.2 `bts_accumulators_live`
 
@@ -303,7 +314,7 @@ nothing else — it does not reset the chemistry (`web_api.c:405-412`).
 | `capacity_mah` | number | 0 → the model's default |
 | `charge_c` | number | C-rate; 0 → the chemistry's default |
 | `discharge_c` | number | C-rate; 0 → the chemistry's default |
-| `shipping_pct` | number | Must be `> 0` and `<= 100`, else 400. `<= 0` after merge → 60.0 |
+| `shipping_pct` | number | Must be `> 0` and `<= 100`, else 400. `<= 0` after merge → 30.0 |
 | `max_duration_minutes` | number | Cast to `uint32`. 0 → no limit |
 | `auto_recharge_to_shipping` | bool | |
 
@@ -457,8 +468,8 @@ parameters. Status: `200`.
 {
   "chemistries": [
     {"name":"NMC","nominal_v":3.70,"charge_v_max":4.200,
-     "discharge_v_min":2.500,"storage_v":3.700,"default_charge_c":0.50,
-     "default_discharge_c":1.00,"charge_term_c":0.050,"temp_min_c":0.0,
+     "discharge_v_min":2.500,"storage_v":3.600,"default_charge_c":1.00,
+     "default_discharge_c":3.00,"charge_term_c":0.100,"temp_min_c":0.0,
      "temp_max_c":45.0,"rest_tolerance_pct":1.0,"rest_minutes":30}
   ],
   "models": [
@@ -648,8 +659,8 @@ Both keys are required.
 | `502` | The I2C write failed; the message is the `esp_err_t` name |
 
 Range is `0` to `(BTS_TOTAL_REGISTERS - 1) * 4` inclusive. The ESP32's
-`BTS_TOTAL_REGISTERS` is **280**, giving a ceiling of **1116** — the top of
-the slot tuning block, which is the unit's own top address. The whole map is
+`BTS_TOTAL_REGISTERS` is **282**, giving a ceiling of **1124** — the top of
+the reset report, which is the unit's own top address. The whole map is
 reachable through this endpoint, including the tuning registers above the unit
 block; the one-register shortfall described in earlier revisions of §2.11 is
 fixed.
@@ -986,7 +997,7 @@ bus.
 | **Register size** | 4 bytes, always |
 | **Register count** | 280 (`TOTAL_REGISTERS`) |
 | **Map version** | **v2.1** — see the warning below |
-| **Address space** | Byte addresses 0 to 1116 inclusive, always a multiple of 4 |
+| **Address space** | Byte addresses 0 to 1124 inclusive, always a multiple of 4 |
 | **Index** | `index = address / 4` |
 | **Payload byte order** | **Big-endian** |
 
@@ -1132,8 +1143,8 @@ if (((currentRegAddr + 4U) / 4U) < TOTAL_REGISTERS) {
 }
 ```
 
-At the top of the map (address 1116) the pointer stops advancing, and a read
-that continues past it **repeats register 1116** indefinitely. Unbounded it
+At the top of the map (address 1124) the pointer stops advancing, and a read
+that continues past it **repeats register 1124** indefinitely. Unbounded it
 would walk off the end and stay there — and since the address persists across
 transactions, every later read would return out of range
 (`com_cpu2.c:2570-2577`).
@@ -1275,7 +1286,9 @@ to the host as a `float32`.
 | 16 | — | **Unused. Reads a constant 0** — see below | no |
 | 17 | `WD_TRIPPED` | Paused *by the host watchdog* — the link died mid-run | **yes — new in v2** |
 | 18 | `RESTORED` | Paused *by a FRAM boot restore* — the unit reset mid-run | **yes — new in v2** |
-| 19–23 | — | Reserved and free | — |
+| 19–21 | `BALANCING`, `READY`, `SOFT_START` | Pre-charge balance sequence | yes |
+| 22 | `BUS_LIMITED` | Running below its set current to hold the input bus in its window. Not a fault | yes |
+| 23 | — | Reserved and free | — |
 | 24–31 | — | **Unusable** — see below | — |
 
 > ### Bit 16 is not END. Read bit 2.
@@ -1379,7 +1392,7 @@ bits 16-31     reserved
 > not fitted on this board (`BTS_TRIP_GPIO_CHn_ENABLED`, all false).
 >
 > The **software** over-current check (`BTS_tripEpwm()`) still runs every
-> control pass as the first line, at ±8 A against the hardware's ±9.5 A. It
+> control pass as the first line, at ±9 A against the hardware's ±9.75 A. It
 > forces the trip zone itself and does not go through the ISR, so it does not
 > set these bits.
 
@@ -1427,7 +1440,7 @@ The only register that causes an action rather than storing a value.
 > starts a discharge rather than doing nothing.
 >
 > `modeCallback()` also **refuses the command outright** if the DC input
-> voltage is outside the charge/discharge restrict window, leaving the
+> voltage is past `eChargeDisableV` / `eDischargeDisableV`, leaving the
 > channel stopped with no error anywhere. Always read the status register
 > back.
 >
@@ -1441,7 +1454,7 @@ The only register that causes an action rather than storing a value.
 
 ## 2.8 The complete register map
 
-**280 registers, byte addresses 0 to 1116.** `index = address / 4`.
+**282 registers, byte addresses 0 to 1124.** `index = address / 4`.
 
 Four regions, each with a fixed per-slot stride so that adding a field later
 does not move every address again:
@@ -1452,6 +1465,7 @@ does not move every address again:
 | **Settings** | 384 | 72 B (18 regs) | 18 | mostly RW | 384 – 959 |
 | **Unit** | 960 | — | 27 total | mixed | 960 – 1064 |
 | **Slot tuning** | 1068 | — | 13 total | RW | 1068 – 1116 |
+| **Reset report** | 1120 | — | 2 total | RO | 1120 – 1124 |
 
 The arithmetic closes exactly: runtime channel 7 ends at 383, immediately
 before the settings base; settings channel 7 ends at 959, immediately before
@@ -1462,9 +1476,9 @@ base.
 coefficients for the current and voltage control loops — sits above the unit
 block and is part of the reachable address space. Several documents, and the
 header comment in `registers.h` itself, still describe a 267-register map
-topping out at 1064; they predate that block. `BTS_TOTAL_REGISTERS` is 280 in
+topping out at 1064; they predate that block. `BTS_TOTAL_REGISTERS` is 282 in
 both headers, and both `web_api.c`'s POST ceiling and `ble_svc.c`'s range
-check already enforce 1116.
+check already enforce it.
 
 > **The settings region was compressed on 2026-09-22**, from 24 registers per
 > slot to 18, which moved the unit block down from 1152 to **960** and the top
@@ -1516,9 +1530,10 @@ Channel 0 occupies 0–44, channel 7 occupies 336–380.
 > **`eChX_CellVoltage` / `eChX_CellCurrent` are the 12-bit on-chip ADC,
 > despite the naming.** The 16-bit ADS131M08's engineering values are the
 > *sense* pair two registers along. Every host interface — HTTP, BLE, the
-> panel — shows the 12-bit path unless it explicitly reads the sense pair.
-> The sense pair is what the CC loop regulates against and what the
-> accumulators integrate.
+> panel and the test engine — reports the **sense pair** as the slot's
+> voltage and current (since v0.2.x): it is what the CC loop regulates
+> against and what the accumulators integrate. The 12-bit pair is still
+> published here for comparison and calibration.
 
 `eChX_CellTemp` is the **measurement**, written directly by CPU2 from the two
 ADS1119 converters on I2CB. The configured min/max window is a separate pair
@@ -1650,10 +1665,10 @@ block at risk.
 
 | Address | Name | Access | Units | Meaning |
 |---|---|---|---|---|
-| 960 | `eChargeDisableV` | **RW** | V | Below this, no slot will start at all. Default 9.0 |
-| 964 | `eChargeRestrictV` | **RW** | V | Below this, charge is refused. Default 10.0 |
-| 968 | `eDischargeRestrictV` | **RW** | V | Above this, discharge is refused. Default 15.0 |
-| 972 | `eDischargeDisableV` | **RW** | V | Above this, discharge is disabled. Default 16.0 |
+| 960 | `eChargeDisableV` | **RW** | V | Below this, no slot will start at all. Default 12.8 |
+| 964 | `eChargeRestrictV` | **RW** | V | Charge current is folded back to hold the input above this. Default 13.0 |
+| 968 | `eDischargeRestrictV` | **RW** | V | Discharge current is folded back to hold the input below this. Default 16.4 |
+| 972 | `eDischargeDisableV` | **RW** | V | Above this, discharge is disabled. Default 16.8 |
 | 976 | `eCalibrationMode` | **RW** | command | Writing exactly `2.0f` triggers a deferred F-RAM save of the whole calibration image. **No acknowledgement**, and the register is never cleared. Decoded with no tolerance — `1.9999f` does nothing |
 | 980 | `eUnitState` | RO | enum | `UnitState`, 0–4. See §1.3.1 |
 | 984 | `eInputVoltage` | RO | V | DC input bus voltage |
@@ -1705,7 +1720,29 @@ block costs nothing per poll. See `supervision-and-state-design.md` §1.6.
 > before F-RAM can load — do not write a partial set through §1.13 expecting
 > to fill in the rest afterwards.
 
-**1116 is the top of the map.** A read past it repeats 1116 (§2.4).
+#### Reset report — 1120 to 1124
+
+| Address | Name | Access | Meaning |
+|---|---|---|---|
+| 1120 | `eResetCause` | RO | Why the unit last started, below |
+| 1124 | `eResetCount` | RO | Fault restarts since power-on. Stops at 255 |
+
+| Cause | Name | Meaning |
+|---|---|---|
+| 0 | `POWER_ON` | |
+| 1 | `EXTERNAL` | Reset pin, or the debugger |
+| 2 | `CPU1_HANG` | CPU1 stopped feeding its watchdog |
+| 3 | `CPU1_CRASH` | Illegal instruction, or an interrupt with no handler |
+| 4 | `HARDWARE` | Memory error or clock failure |
+| 5 | `SENSING` | A driving slot's ADS131M08 stopped, or lost its set-up |
+| 6 | `CPU2_LOST` | CPU2's heartbeat stopped |
+
+From 2 up it was a fault: every power stage was switched off, both cores
+restarted, and any slot that was running came back `PAUSED` + `RESTORED`. See
+`supervision-and-state-design.md` §4.5. Both read 0 until CPU1 has published
+them, at the same moment `eGroupSize` stops being 0.
+
+**1124 is the top of the map.** A read past it repeats 1124 (§2.4).
 
 #### Global voltage thresholds — 960 to 972
 
@@ -1860,8 +1897,8 @@ CPU1 owns `enable_logic` and the control loop.
 ### This is not over-current protection
 
 The watchdog is a supervision timeout measured in **seconds**. The fast
-protection is the software check in `BTS_tripEpwm()` (±8 A, every control
-pass) and the CMPSS hardware trips (±9.5 A, within the switching cycle). Do
+protection is the software check in `BTS_tripEpwm()` (±9 A, every control
+pass) and the CMPSS hardware trips (±9.75 A, within the switching cycle). Do
 not describe or rely on the watchdog as anything else.
 
 The spurious `WARNING: host watchdog DISABLED` that earlier revisions of this
