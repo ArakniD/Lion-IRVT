@@ -30,7 +30,9 @@
  * NO CHARGE STARTS ON A HOT CELL. From 35 degC up the slot stays in the state it
  * is resting in until the cell has cooled: before the first charge, a repeated
  * one, and the recharge. A charge under way stops at 45 degC, a discharge at the
- * chemistry's own limit, 60 degC for NMC.
+ * chemistry's own limit, 60 degC for NMC. The two stops hold for EVERY run on the
+ * unit, also one that Home Assistant or the AT console started - see
+ * watch_unowned() - because the C2000 leaves cell temperature to this board.
  *
  * WHY THE ENGINE TERMINATES THE DISCHARGE
  * ---------------------------------------
@@ -80,7 +82,8 @@ extern "C" {
 #define SLOT_COUNT          BTS_NUM_CHANNELS
 #define SERIAL_MAX          32
 
-/* test_engine_run_direct(): the cell is at or above BTS_CHARGE_START_MAX_C. */
+/* test_engine_run_direct() and test_engine_resume(): the cell is at or above
+ * BTS_CHARGE_START_MAX_C and would be charged. */
 #define ENGINE_ERR_TOO_HOT  0x7E01
 
 typedef enum {

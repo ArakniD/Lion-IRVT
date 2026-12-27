@@ -316,9 +316,14 @@ charged until the time limit.
 A test waits, resting, until the cell has cooled: before the first charge, before
 a repeated one, and before the recharge, when a cell fresh off a 3C discharge is
 at its hottest. The panel says `TOO HOT, WAIT` and `GET /api/status` has
-`cooling: true`. A charge started by hand, from the panel, Home Assistant or the
-AT console, is refused instead. One started from Home Assistant or the AT
-console is not supervised afterwards, so the 45 °C stop does not apply to it.
+`cooling: true`. A charge started or resumed by hand, from the panel, Home
+Assistant or the AT console, is refused instead.
+
+**The two stops apply to every run on the unit, whoever started it.** The C2000
+regulates and ends a run on voltage and current; cell temperature is this
+board's job. A run from Home Assistant or the AT console that gets too hot is
+stopped and the slot shows `OVER_TEMP`, as a test would, and has to be cleared
+before the next start.
 
 ### A restart of this board does not end a test
 

@@ -137,6 +137,14 @@ const bts_at_register_t *bts_at_register_find(const char *name)
     return NULL;
 }
 
+/* A refused write is this board's own decision, not a fault on the link. */
+static const char *at_write_result(esp_err_t err)
+{
+    return (err == ESP_OK)              ? "OK"
+         : (err == ESP_ERR_NOT_ALLOWED) ? "ERROR: Cell too hot to charge"
+                                        : "ERROR: Link failure";
+}
+
 /*
  * AT+SYSINFO? - proxy diagnostics, not a BTS register.
  *
@@ -218,7 +226,7 @@ static bool at_try_slot_command(const char *name)
         return false;
     }
 
-    at_respond(err == ESP_OK ? "OK" : "ERROR: Link failure");
+    at_respond(at_write_result(err));
     return true;
 }
 
@@ -333,8 +341,7 @@ static void at_handle_line(char *line)
             return;
         }
         float value = strtof(value_str + 1, NULL);
-        esp_err_t err = bts_link_write_reg(reg->address, value);
-        at_respond(err == ESP_OK ? "OK" : "ERROR: Link failure");
+        at_respond(at_write_result(bts_link_write_reg(reg->address, value)));
         return;
     }
 

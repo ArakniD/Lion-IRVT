@@ -614,6 +614,9 @@ static esp_err_t h_slot_action(httpd_req_t *req)
         return send_error(req, "409 Conflict",
                           "slot is not in a state that accepts this action");
     }
+    if (err == ENGINE_ERR_TOO_HOT) {
+        return send_error(req, "409 Conflict", "the cell is too hot to charge");
+    }
     if (err != ESP_OK) {
         return send_error(req, "500 Internal Server Error", esp_err_to_name(err));
     }
