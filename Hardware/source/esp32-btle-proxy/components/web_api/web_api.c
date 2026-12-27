@@ -306,6 +306,8 @@ static void emit_slot(json_out_t *j, uint8_t slot, const slot_status_t *st,
     json_kv_f(j, "progress", st->progress, 3);
     json_kv_u(j, "elapsed_s", st->elapsed_s);
     json_kv_u(j, "state_elapsed_s", st->state_elapsed_s);
+    /* Resting because the cell is too hot to charge yet. */
+    json_kv_bool(j, "cooling", st->cooling);
     json_kv_u(j, "bts_status", st->status_bits);
     json_kv_str(j, "serial", st->config.serial);
 

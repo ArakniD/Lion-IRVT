@@ -5,15 +5,18 @@
  *
  * SEQUENCE
  * --------
- * A slot is armed with a cell configuration and then started. The engine
- * runs one of two paths depending on how full the cell is when it arrives:
+ * A slot is armed with a cell configuration and then started. Every test
+ * charges first, however full the cell looks, so the discharge always starts
+ * from a full cell:
  *
  *   IDLE
- *     -> CHECK_REST      measure open-circuit voltage
- *        if V >= charge_v_max * (1 - rest_tolerance_pct/100)
- *          -> DISCHARGE
- *        else
- *          -> CHARGE -> REST (rest_minutes) -> DISCHARGE
+ *     -> CHECK_REST      a cell is there, the right way round; note its voltage
+ *     -> CHARGE          CC then CV, until the current tapers
+ *     -> REST            rest_minutes, then the cell must read at least
+ *                        charge_v_max * (1 - rest_tolerance_pct/100):
+ *        below it, once    -> CHARGE again
+ *        below it, twice   -> FAULT, NOT_FULL
+ *                        (so does a charge past 1.3 x the rated capacity)
  *     -> DISCHARGE       CC at the discharge C rate until the cell reaches
  *                        discharge_v_min, integrating mAh/mWh locally
  *     -> DISCHARGE_REST  settle, then record the true end voltage
@@ -23,6 +26,11 @@
  *     -> COMPLETE
  *
  * Any state can transition to FAULT or ABORTED.
+ *
+ * NO CHARGE STARTS ON A HOT CELL. From 35 degC up the slot stays in the state it
+ * is resting in until the cell has cooled: before the first charge, a repeated
+ * one, and the recharge. A charge under way stops at 45 degC, a discharge at the
+ * chemistry's own limit, 60 degC for NMC.
  *
  * WHY THE ENGINE TERMINATES THE DISCHARGE
  * ---------------------------------------
@@ -71,6 +79,9 @@ extern "C" {
 
 #define SLOT_COUNT          BTS_NUM_CHANNELS
 #define SERIAL_MAX          32
+
+/* test_engine_run_direct(): the cell is at or above BTS_CHARGE_START_MAX_C. */
+#define ENGINE_ERR_TOO_HOT  0x7E01
 
 typedef enum {
     SLOT_STATE_IDLE = 0,
@@ -135,6 +146,13 @@ typedef enum {
      * this board restarted. Appended.
      */
     SLOT_FAULT_BTS_STOPPED,
+    /*
+     * The cell will not fill. Either it was charged twice and still rested
+     * below the full threshold - it is discharging itself, or its resistance is
+     * so high that the charge ended early - or it took 1.3 times its rated
+     * capacity without the charge ending. No capacity is measured. Appended.
+     */
+    SLOT_FAULT_NOT_FULL,
     SLOT_FAULT_COUNT,
 } slot_fault_t;
 
@@ -272,6 +290,8 @@ typedef struct {
      * start.
      */
     bool             direct_charge;
+    /* Resting because the cell is too hot to charge yet. */
+    bool             cooling;
     /*
      * Which half of the BTS's CCCV law is regulating. A charge crosses from
      * CC to CV at the voltage limit and then tapers, so CV is the signal

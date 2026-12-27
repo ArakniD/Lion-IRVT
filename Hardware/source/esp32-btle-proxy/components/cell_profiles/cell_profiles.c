@@ -17,8 +17,7 @@
  *   table keeps the true datasheet figure so that the cap is visible and
  *   auditable rather than silently baked in.
  *
- * Charge ratings are the standard-charge figures, not the fast-charge ones:
- * a capacity test wants a repeatable charge, not the quickest one.
+ * The charge ratings cap whatever the chemistry's C rate asks for.
  */
 
 #include <string.h>
@@ -41,11 +40,14 @@ static const char *NVS_NAMESPACE = "cellchem";
  *   NMC        1C charge, 3C discharge - so a 2500 mAh cell runs 2.5 A in
  *              and 7.5 A out, and a 3000 mAh cell 3 A in and 8 A out (9 A is
  *              its 3C, capped at the unit's 8 A in cell_profile_resolve()).
+ *              1.5C was considered on 2026-12-27 and turned down: many
+ *              high-capacity NMC cells are rated for less, and a cell entered
+ *              by chemistry and capacity alone has no model rating to cap it.
  *   all        charge termination at 10% of nominal capacity - 0.25 A for a
  *              2500 mAh cell. charge_term_c is 0.10 everywhere.
  *
- * The other chemistries keep their rates: the 3C figure is an NMC high-drain
- * standard and is not safe to assume for LCO or LFP cells generally.
+ * The other chemistries keep their rates: these figures are an NMC high-drain
+ * standard and are not safe to assume for LCO, LFP or NCA cells generally.
  *
  * storage_v is the resting voltage at roughly 30% state of charge, which is
  * the shipping state the "recharge to shipping capacity" step targets
@@ -67,7 +69,7 @@ static const cell_chemistry_profile_t k_chemistry[CELL_CHEM_COUNT] = {
         .charge_term_c = 0.10f,
         .temp_min_c = 0.0f,
         .temp_max_c = 45.0f,
-        .rest_tolerance_pct = 5.0f,
+        .rest_tolerance_pct = 2.5f,
         .rest_minutes = 30,
     },
     [CELL_CHEM_LTO] = {
@@ -86,7 +88,7 @@ static const cell_chemistry_profile_t k_chemistry[CELL_CHEM_COUNT] = {
         .charge_term_c = 0.10f,
         .temp_min_c = -20.0f,
         .temp_max_c = 55.0f,
-        .rest_tolerance_pct = 5.0f,
+        .rest_tolerance_pct = 11.0f,
         .rest_minutes = 15,
     },
     [CELL_CHEM_LFP] = {
@@ -100,7 +102,7 @@ static const cell_chemistry_profile_t k_chemistry[CELL_CHEM_COUNT] = {
         .charge_term_c = 0.10f,
         .temp_min_c = 0.0f,
         .temp_max_c = 55.0f,
-        .rest_tolerance_pct = 5.0f,
+        .rest_tolerance_pct = 9.0f,
         .rest_minutes = 30,
     },
     [CELL_CHEM_NMC] = {
@@ -114,7 +116,7 @@ static const cell_chemistry_profile_t k_chemistry[CELL_CHEM_COUNT] = {
         .charge_term_c = 0.10f,
         .temp_min_c = 0.0f,
         .temp_max_c = 60.0f,
-        .rest_tolerance_pct = 5.0f,
+        .rest_tolerance_pct = 2.5f,
         .rest_minutes = 30,
     },
     [CELL_CHEM_NONE] = {
@@ -134,7 +136,7 @@ static const cell_chemistry_profile_t k_chemistry[CELL_CHEM_COUNT] = {
         .charge_term_c = 0.10f,
         .temp_min_c = -20.0f,
         .temp_max_c = 60.0f,
-        .rest_tolerance_pct = 5.0f,
+        .rest_tolerance_pct = 100.0f,
         .rest_minutes = 0,
     },
     [CELL_CHEM_NCA] = {
@@ -148,7 +150,7 @@ static const cell_chemistry_profile_t k_chemistry[CELL_CHEM_COUNT] = {
         .charge_term_c = 0.10f,
         .temp_min_c = 0.0f,
         .temp_max_c = 60.0f,
-        .rest_tolerance_pct = 5.0f,
+        .rest_tolerance_pct = 2.5f,
         .rest_minutes = 30,
     },
 };

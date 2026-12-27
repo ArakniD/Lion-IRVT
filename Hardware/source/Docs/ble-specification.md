@@ -499,9 +499,11 @@ reject the record - both are appended, never inserted.
 | 4 | `CMPSS_TRIP` | | 10 | `CELL_REVERSED` |
 | 5 | `GPIO_TRIP` | | 11 | `COMMS` |
 | 12 | `OVER_VOLTAGE` | | 13 | `DISCONNECT` |
-| 14 | `BTS_STOPPED` | | | |
+| 14 | `BTS_STOPPED` | | 15 | `NOT_FULL` |
 
 `BTS_STOPPED`: the unit shows the slot stopped without having ended the run.
+`NOT_FULL`: the cell rested too low after two charges, or took 1.3 times its
+rated capacity without the charge ending. No capacity is measured.
 
 #### 3.9.3 `status_bits` — the BTS status word
 

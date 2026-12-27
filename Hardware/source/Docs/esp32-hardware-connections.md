@@ -238,7 +238,10 @@ full brightness. The firmware limits that two ways:
 
 - It runs the strip at **5% brightness** (13 of 255), roughly 25 mA worst
   case. These are indicators, not lighting. It was 10% (26 of 255) until
-  2026-11-17, when the ESP32 kept browning out on the 5V rail.
+  2026-11-17, when the ESP32 kept browning out on the 5V rail. With that and
+  Wi-Fi off while Bluetooth is connected, it is stable on the board's own
+  supply, with no USB plugged in and all eight slots discharging at 7.8 A
+  (v0.5.1, 2026-12-26).
 - That is also the driver's **hard ceiling** (`LED_STRIP_MAX_BRIGHTNESS` in
   `led_strip.h`). It is in the driver, not the caller, so no setting can exceed
   it: a larger value is clamped and logged.

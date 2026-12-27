@@ -181,11 +181,12 @@ Each element of `slots`:
 |---|---|---|
 | `slot` | 0–7 | Slot index |
 | `state` | string | `IDLE`, `CHECK_REST`, `CHARGE`, `REST`, `DISCHARGE`, `DISCHARGE_REST`, `RECHARGE`, `COMPLETE`, `FAULT`, `ABORTED`, `BTS_PAUSED`, `DIRECT`. `DIRECT` is a bare charge or discharge started from the front panel, supervised but with no test sequence |
-| `fault` | string | `NONE`, `OVER_TEMP`, `UNDER_TEMP`, `OVER_CURRENT`, `CMPSS_TRIP`, `GPIO_TRIP`, `TIMEOUT`, `BTS_OFFLINE`, `UNIT_STATE`, `NO_CELL`, `CELL_REVERSED`, `COMMS`, `OVER_VOLTAGE`, `DISCONNECT`, `BTS_STOPPED` (the unit stopped the slot without ending the run) |
+| `fault` | string | `NONE`, `OVER_TEMP`, `UNDER_TEMP`, `OVER_CURRENT`, `CMPSS_TRIP`, `GPIO_TRIP`, `TIMEOUT`, `BTS_OFFLINE`, `UNIT_STATE`, `NO_CELL`, `CELL_REVERSED`, `COMMS`, `OVER_VOLTAGE`, `DISCONNECT`, `BTS_STOPPED` (the unit stopped the slot without ending the run), `NOT_FULL` (the cell will not fill: it rested too low after two charges, or took 1.3 times its rated capacity) |
 | `configured` | bool | A cell profile has been applied |
 | `voltage_v` | float, 3 dp | Cell volts, **16-bit ADS131M08** (register `eChX_SenseVoltage`) |
 | `current_a` | float, 3 dp | Cell amps, same path (`eChX_SenseCurrent`). Negative = discharge |
 | `temp_c` | float, 1 dp | Cell temperature, from the ADS1119 converters |
+| `cooling` | bool | Resting because the cell is at 35 °C or more and may not be charged yet |
 | `live_mah` / `live_mwh` | float, 1 dp | ESP32-integrated charge and energy for the current phase |
 | `progress` | float, 3 dp | 0..1 and beyond |
 | `elapsed_s`, `state_elapsed_s` | uint32 | Seconds since test start / state entry |
@@ -470,7 +471,7 @@ parameters. Status: `200`.
     {"name":"NMC","nominal_v":3.70,"charge_v_max":4.200,
      "discharge_v_min":2.500,"storage_v":3.600,"default_charge_c":1.00,
      "default_discharge_c":3.00,"charge_term_c":0.100,"temp_min_c":0.0,
-     "temp_max_c":45.0,"rest_tolerance_pct":1.0,"rest_minutes":30}
+     "temp_max_c":60.0,"rest_tolerance_pct":2.5,"rest_minutes":30}
   ],
   "models": [
     {"name":"30Q","manufacturer":"Samsung","chemistry":"NMC",

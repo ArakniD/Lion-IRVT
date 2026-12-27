@@ -262,13 +262,14 @@ and discards the first. A read path that omits this returns shifted garbage.
 
 ```
 IDLE
- └─ CHECK_REST      measure open-circuit voltage after a 10 s settle
-     ├─ V ≥ charge_v_max × (1 − rest_tolerance_pct/100)  →  DISCHARGE
-     └─ otherwise                                        →  CHARGE
- ├─ CHARGE          CC at the charge C rate, then CV, until the current
- │                  tapers to charge_term_c × capacity
- ├─ REST            the chemistry's rest_minutes; the voltage at the end is
- │                  recorded as the discharge's true start voltage
+ ├─ CHECK_REST      10 s settle; a cell is there and the right way round
+ ├─ CHARGE          always, however full the cell looks. CC at the charge C
+ │                  rate, then CV, until the current tapers to
+ │                  charge_term_c × capacity
+ ├─ REST            the chemistry's rest_minutes, then the cell must read at
+ │                  least charge_v_max × (1 − rest_tolerance_pct/100). Below
+ │                  it: one more CHARGE and REST, then a NOT_FULL fault. The
+ │                  voltage here is the discharge's true start voltage
  ├─ DISCHARGE       zero the counters, then CC at the discharge C rate until
  │                  the cell reaches discharge_v_min, integrating mAh/mWh
  ├─ DISCHARGE_REST  5 min settle, then record the true rested end voltage
@@ -284,6 +285,40 @@ state including `IDLE`, when the unit reports the slot paused — a watchdog
 timeout, or a run restored from F-RAM at boot. That is not a fault and not an
 idle slot: starting or reconfiguring it is refused until an operator resumes
 or aborts it.
+
+**Why every test charges first.** Until 2026-12-27 a cell within 5% of its
+maximum voltage went straight to discharge. For NMC that is 3.99 V, well short
+of full, so the result was the charge the cell arrived with. A full cell now
+adds a few minutes of charging and the rest.
+
+**The full check** is per chemistry, because full cells relax by different
+amounts:
+
+| Chemistry | `rest_tolerance_pct` | Must rest at |
+|---|---|---|
+| NMC, NCA, LCO | 2.5 | 4.095 V |
+| LFP | 9 | 3.32 V |
+| LTO | 11 | 2.49 V |
+| NONE | 100 | not checked |
+
+A charge that puts in more than 1.3 times the rated capacity also ends as
+`NOT_FULL`: a cell with an internal leak never tapers, and would otherwise be
+charged until the time limit.
+
+**Hot cells are not charged.**
+
+| | Limit |
+|---|---|
+| Starting a charge | the cell must be under 35 °C. It warms by 5-6 °C on a 1C charge |
+| Charging | stops at 45 °C, as `OVER_TEMP`, or lower if the profile says so |
+| Discharging | the chemistry's own limit: 60 °C for NMC and NCA, 55 °C for LFP and LTO, 45 °C for LCO |
+
+A test waits, resting, until the cell has cooled: before the first charge, before
+a repeated one, and before the recharge, when a cell fresh off a 3C discharge is
+at its hottest. The panel says `TOO HOT, WAIT` and `GET /api/status` has
+`cooling: true`. A charge started by hand, from the panel, Home Assistant or the
+AT console, is refused instead. One started from Home Assistant or the AT
+console is not supervised afterwards, so the 45 °C stop does not apply to it.
 
 ### A restart of this board does not end a test
 
@@ -369,7 +404,10 @@ Chemistries: **LCO, LTO, LFP, NMC, NCA**.
 
 Default rates: **NMC charges at 1C and discharges at 3C**, so a 2500 mAh
 cell runs 2.5 A in and 7.5 A out and a 3000 mAh cell 3 A in and 8 A out
-(its 9 A 3C capped at the unit's 8 A). **Every chemistry ends a charge at
+(its 9 A 3C capped at the unit's 8 A). A model's own ratings cap both. **A cell
+entered by chemistry and capacity alone has no such cap**, and some
+high-capacity NMC cells are rated for less than 1C: pick the model, add a
+custom one with its ratings, or set the C rate. **Every chemistry ends a charge at
 10% of nominal capacity** - 0.25 A for a 2500 mAh cell. A rate typed on the
 panel or sent as a C-rate still wins over these.
 

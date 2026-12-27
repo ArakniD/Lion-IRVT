@@ -776,6 +776,7 @@ static const char *fault_text(const slot_status_t *st)
     case SLOT_FAULT_OVER_VOLTAGE:  return "Over voltage";
     case SLOT_FAULT_DISCONNECT:    return "Cell disconnect";
     case SLOT_FAULT_BTS_STOPPED:   return "Unit stopped it";
+    case SLOT_FAULT_NOT_FULL:      return "Won't hold charge";
     default:                       return slot_fault_name(st->fault);
     }
 }
@@ -1092,6 +1093,9 @@ static void report(esp_err_t err, const char *ok_text)
     switch (err) {
     case ESP_ERR_NOT_ALLOWED:
         set_note("Tripped/paused", C_RED);
+        break;
+    case ENGINE_ERR_TOO_HOT:
+        set_note("Cell too hot", C_RED);
         break;
     case ESP_ERR_INVALID_STATE:
         set_note("Busy or not set", C_RED);
@@ -1528,6 +1532,10 @@ static void draw_header(const bts_snapshot_t *snap)
 static const char *big_caption(const slot_status_t *st, uint16_t *colour)
 {
     *colour = C_GREY;
+    if (st->cooling) {
+        *colour = C_YELLOW;
+        return "TOO HOT, WAIT";
+    }
     switch (st->state) {
     case SLOT_STATE_CHARGE:
     case SLOT_STATE_RECHARGE:
