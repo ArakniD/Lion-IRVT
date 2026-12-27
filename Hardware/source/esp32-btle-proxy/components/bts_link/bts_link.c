@@ -291,12 +291,18 @@ static int mode_reg_slot(uint16_t reg_addr)
 
 /* Not through bts_link_get_snapshot(): that is over 1 KB on the caller's stack,
  * and BLE writes come from the 4 KB NimBLE host task. */
-static bool cell_too_hot_to_charge(int slot)
+static bool puts_hot_cell_on_charge(int slot, uint32_t mode)
 {
     bool hot = false;
     if (xSemaphoreTake(s_snap_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         const bts_channel_state_t *ch = &s_snapshot.channel[slot];
-        hot = ch->valid && ch->cell_temp_c >= BTS_CHARGE_START_MAX_C + 1.0f;
+        /* A resume goes the way the paused slot was going, whatever else the
+         * mode word says. */
+        const bool charge = (mode & BTS_MODE_RESUME)
+                                ? (ch->status_bits & BTS_STATUS_CHARGING) != 0
+                                : (mode & BTS_MODE_CHARGE) != 0;
+        hot = charge && ch->valid &&
+              ch->cell_temp_c >= BTS_CHARGE_START_MAX_C + 1.0f;
         xSemaphoreGive(s_snap_mutex);
     }
     return hot;
@@ -318,8 +324,8 @@ esp_err_t bts_link_write_reg(uint16_t reg_addr, float value)
     /* Home Assistant and the AT console can start a charge without the test
      * engine, which is what waits for a hot cell. Calibration drives a bench
      * short, not a cell. */
-    if (is_run && ((uint32_t)value & BTS_MODE_CHARGE) &&
-        !((uint32_t)value & BTS_MODE_CALIBRATE) && cell_too_hot_to_charge(slot)) {
+    if (is_run && !((uint32_t)value & BTS_MODE_CALIBRATE) &&
+        puts_hot_cell_on_charge(slot, (uint32_t)value)) {
         ESP_LOGW(TAG, "ch%d: charge refused, the cell is too hot", slot);
         return ESP_ERR_NOT_ALLOWED;
     }

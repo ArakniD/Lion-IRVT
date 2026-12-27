@@ -104,6 +104,9 @@ static const char *TAG = "test_engine";
  */
 #define CHARGE_TEMP_MAX_C       45.0f
 
+/* For a run on a slot with no profile, which has no limit of its own. */
+#define UNCONFIGURED_TEMP_MAX_C 60.0f
+
 #define NO_CELL_VOLTAGE_V       0.30f
 #define REVERSED_VOLTAGE_V      (-0.05f)
 
@@ -1555,6 +1558,55 @@ drop:
     return true;
 }
 
+/*
+ * Temperature limits for a run the engine did not start.
+ *
+ * Home Assistant and the AT console can write the unit's mode register
+ * themselves, and the C2000 leaves cell temperature to this board. Such a run
+ * used to have no temperature limit at all. It gets the same ones a test has,
+ * and the same fault, so it is visible and has to be cleared.
+ *
+ * Followers are left out. A group is several converters on ONE cell, and that
+ * cell has one sensor, the leader's; what a follower's sensor reads means
+ * nothing.
+ */
+static void watch_unowned(uint8_t slot, const bts_snapshot_t *snap)
+{
+    slot_ctx_t                *c  = &s_slot[slot];
+    const bts_channel_state_t *ch = &snap->channel[slot];
+
+    if (!ch->valid || ch->paused || !(ch->status_bits & BTS_STATUS_RUNNING) ||
+        (ch->status_bits & BTS_STATUS_CALIBRATING) ||
+        bts_slot_is_follower(&snap->unit, slot)) {
+        c->fault_polls = 0;
+        return;
+    }
+
+    float limit = c->configured ? c->profile.temp_max_c : UNCONFIGURED_TEMP_MAX_C;
+    if (ch->status_bits & BTS_STATUS_CHARGING) {
+        limit = fminf(limit, CHARGE_TEMP_MAX_C);
+    }
+
+    slot_fault_t f = SLOT_FAULT_NONE;
+    if (ch->cell_temp_c > limit) {
+        f = SLOT_FAULT_OVER_TEMP;
+    } else if (c->configured && ch->cell_temp_c < c->profile.temp_min_c) {
+        f = SLOT_FAULT_UNDER_TEMP;
+    }
+    if (f == SLOT_FAULT_NONE) {
+        c->fault_polls = 0;
+        return;
+    }
+    if (c->new_poll && ++c->fault_polls >= FAULT_POLLS) {
+        c->fault_polls = 0;
+        ESP_LOGE(TAG, "slot %u: %.1f degC on a %s this board did not start, "
+                      "limit %.0f", slot, ch->cell_temp_c,
+                 (ch->status_bits & BTS_STATUS_CHARGING) ? "charge" : "discharge",
+                 limit);
+        fail(slot, f);
+    }
+}
+
 static void tick_slot(uint8_t slot, const bts_snapshot_t *snap)
 {
     slot_ctx_t                *c  = &s_slot[slot];
@@ -1591,6 +1643,7 @@ static void tick_slot(uint8_t slot, const bts_snapshot_t *snap)
     case SLOT_STATE_COMPLETE:
     case SLOT_STATE_FAULT:
     case SLOT_STATE_ABORTED:
+        watch_unowned(slot, snap);
         return;
     case SLOT_STATE_BTS_PAUSED:
         /*
@@ -2341,6 +2394,10 @@ esp_err_t test_engine_resume(uint8_t slot)
     const bts_channel_state_t *ch = &snap.channel[slot];
     if (!ch->valid || !ch->paused) {
         return ESP_ERR_INVALID_STATE;
+    }
+    if ((ch->status_bits & BTS_STATUS_CHARGING) &&
+        ch->cell_temp_c >= BTS_CHARGE_START_MAX_C) {
+        return ENGINE_ERR_TOO_HOT;
     }
 
     /*

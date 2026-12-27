@@ -115,6 +115,9 @@ AT+T<n>?                +T<n>=<state>,fault:<fault>,test_s:<s>,phase_s:<s>,mah:<
 `mah` is the current phase's count, `result_mah` the last measured discharge.
 A start that is refused answers `ERROR: Refused`.
 
+The ESP32 console also refuses to put a hot cell on charge: a mode write or a
+`RESUME` that would, at 36 °C or above, answers `ERROR: Cell too hot to charge`.
+
 Every line is terminated `\r` or `\n`; every response ends `\r\n`.
 
 **A bare `AT` is ignored, deliberately.** Both consoles test for the `AT+`
