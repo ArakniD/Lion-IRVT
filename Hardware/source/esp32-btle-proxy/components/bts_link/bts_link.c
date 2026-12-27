@@ -289,6 +289,19 @@ static int mode_reg_slot(uint16_t reg_addr)
     return (reg_addr - BTS_SET_BASE) / BTS_SET_STRIDE;
 }
 
+/* Not through bts_link_get_snapshot(): that is over 1 KB on the caller's stack,
+ * and BLE writes come from the 4 KB NimBLE host task. */
+static bool cell_too_hot_to_charge(int slot)
+{
+    bool hot = false;
+    if (xSemaphoreTake(s_snap_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        const bts_channel_state_t *ch = &s_snapshot.channel[slot];
+        hot = ch->valid && ch->cell_temp_c >= BTS_CHARGE_START_MAX_C + 1.0f;
+        xSemaphoreGive(s_snap_mutex);
+    }
+    return hot;
+}
+
 /*
  * Every host-side mode write comes through here - the engine, BLE, HTTP and
  * the AT console - so this is where a stop is noted and a start cancels one.
@@ -301,6 +314,15 @@ esp_err_t bts_link_write_reg(uint16_t reg_addr, float value)
      * that is still being chased alone. */
     const bool is_run  = (slot >= 0) && value > 0.0f &&
                          ((uint32_t)value & (BTS_MODE_RUN | BTS_MODE_RESUME)) != 0;
+
+    /* Home Assistant and the AT console can start a charge without the test
+     * engine, which is what waits for a hot cell. Calibration drives a bench
+     * short, not a cell. */
+    if (is_run && ((uint32_t)value & BTS_MODE_CHARGE) &&
+        !((uint32_t)value & BTS_MODE_CALIBRATE) && cell_too_hot_to_charge(slot)) {
+        ESP_LOGW(TAG, "ch%d: charge refused, the cell is too hot", slot);
+        return ESP_ERR_NOT_ALLOWED;
+    }
 
     /* Noted before the bus is taken: a stop that cannot get the bus is
      * exactly the one the poll task has to send later. */

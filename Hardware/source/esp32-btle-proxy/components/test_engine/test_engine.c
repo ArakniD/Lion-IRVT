@@ -80,6 +80,30 @@ static const char *TAG = "test_engine";
 #define FAULT_POLLS             3
 #define DONE_POLLS              2
 
+/*
+ * Extra charges a cell gets when it rests too low after the first one. A cell
+ * that still will not hold its voltage after this is leaking or worn out, and
+ * its capacity figure would mean nothing.
+ */
+#define TOPOFF_RETRIES          1
+
+/*
+ * A charge that has put in this many times the cell's rated capacity is not
+ * filling it. A cell with an internal leak above the taper current never lets
+ * the current fall far enough to end the charge, and used to be fed until the
+ * time limit, 12 hours by default. Above 1 because a rating is a minimum and
+ * an entered capacity is often rounded.
+ */
+#define CHARGE_LIMIT_FACTOR     1.3
+
+/*
+ * A charge stops here whatever the profile's own limit, which is the one for
+ * discharging: 60 degC for NMC. Charging a lithium-ion cell much above 45 degC
+ * ages it and can damage it. Starting one is held off lower still, at
+ * BTS_CHARGE_START_MAX_C, by cool_enough().
+ */
+#define CHARGE_TEMP_MAX_C       45.0f
+
 #define NO_CELL_VOLTAGE_V       0.30f
 #define REVERSED_VOLTAGE_V      (-0.05f)
 
@@ -157,6 +181,12 @@ typedef struct {
     coulomb_counter_t       charge_cc;   /* CHARGE and RECHARGE both use this */
 
     float                   recharge_target_mah;
+
+    /* Charges repeated in this test because the cell rested too low. */
+    uint8_t                 topoffs;
+
+    /* Ready to charge, but the cell is still too hot. See cool_enough(). */
+    bool                    cooling;
 
     /* SLOT_STATE_DIRECT only: which way the bare run goes. */
     bool                    direct_charge;
@@ -240,6 +270,7 @@ static const char *k_fault_names[SLOT_FAULT_COUNT] = {
     "NONE", "OVER_TEMP", "UNDER_TEMP", "OVER_CURRENT", "CMPSS_TRIP",
     "GPIO_TRIP", "TIMEOUT", "BTS_OFFLINE", "UNIT_STATE", "NO_CELL",
     "CELL_REVERSED", "COMMS", "OVER_VOLTAGE", "DISCONNECT", "BTS_STOPPED",
+    "NOT_FULL",
 };
 
 const char *slot_state_name(slot_state_t state)
@@ -303,6 +334,7 @@ static void enter_state(uint8_t slot, slot_state_t state)
     c->pending_fault    = SLOT_FAULT_NONE;
     c->fault_polls      = 0;
     c->done_polls       = 0;
+    c->cooling          = false;
     c->changed          = true;
 }
 
@@ -320,6 +352,29 @@ static bool held(slot_ctx_t *c, bool cond)
         c->done_polls++;
     }
     return c->done_polls >= DONE_POLLS;
+}
+
+/*
+ * True once the cell is cool enough to be put on charge.
+ *
+ * Asked before every charge, from the state the slot is resting in, so a hot
+ * cell shows as resting and not as charging at 0 A. A cell just taken off a 3C
+ * discharge reads 45 degC and more. The test's own time limit bounds the wait.
+ */
+static bool cool_enough(uint8_t slot, const bts_channel_state_t *ch)
+{
+    slot_ctx_t *c = &s_slot[slot];
+
+    if (held(c, ch->valid && ch->cell_temp_c < BTS_CHARGE_START_MAX_C)) {
+        return true;
+    }
+    if (!c->cooling && ch->valid && ch->cell_temp_c >= BTS_CHARGE_START_MAX_C) {
+        ESP_LOGW(TAG, "slot %u: %.1f degC, waiting to charge until it is under %.0f",
+                 slot, ch->cell_temp_c, BTS_CHARGE_START_MAX_C);
+        c->cooling = true;
+        c->changed = true;
+    }
+    return false;
 }
 
 static void fail(uint8_t slot, slot_fault_t fault)
@@ -486,7 +541,13 @@ static slot_fault_t check_safety(uint8_t slot, const bts_snapshot_t *snap)
         return SLOT_FAULT_DISCONNECT;
     }
 
-    if (ch->cell_temp_c > c->profile.temp_max_c) {
+    const bool on_charge = c->power_started &&
+                           (c->state == SLOT_STATE_CHARGE ||
+                            c->state == SLOT_STATE_RECHARGE ||
+                            (c->state == SLOT_STATE_DIRECT && c->direct_charge));
+    const float temp_max = on_charge ? fminf(c->profile.temp_max_c, CHARGE_TEMP_MAX_C)
+                                     : c->profile.temp_max_c;
+    if (ch->cell_temp_c > temp_max) {
         return SLOT_FAULT_OVER_TEMP;
     }
     if (ch->cell_temp_c < c->profile.temp_min_c) {
@@ -637,26 +698,23 @@ static void tick_check_rest(uint8_t slot, const bts_channel_state_t *ch)
     }
 
     /*
-     * "if the resting cell voltage is within 5% of the configured resting
-     * voltage from maximum for that cell type, it can execute a discharge
-     * cycle immediately" - rest_tolerance_pct is a percentage of
-     * charge_v_max, so a 4.20 V NMC cell at 3.99 V or above goes straight
-     * to discharge.
+     * EVERY TEST CHARGES FIRST, however full the cell looks.
+     *
+     * A cell within 5% of its maximum used to go straight to discharge, and
+     * 5% of 4.20 V is 3.99 V - an NMC cell a fifth or more short of full. Its
+     * result was the charge it happened to arrive with, not its capacity: two
+     * cells at 4.03 V and 4.07 V measured 1713 and 1986 mAh on 2026-12-26 in a
+     * batch that otherwise gave 2268 to 2416.
+     *
+     * A cell that really is full costs little: the charge goes to CV almost at
+     * once and ends within minutes. tick_rest() then checks that it is full.
      */
-    const float threshold =
-        c->profile.charge_v_max * (1.0f - c->profile.rest_tolerance_pct / 100.0f);
-
-    c->result.start_voltage_v = v;
-
-    if (v >= threshold) {
-        ESP_LOGI(TAG, "slot %u: %.3f V >= %.3f V, discharging immediately",
-                 slot, v, threshold);
-        enter_state(slot, SLOT_STATE_DISCHARGE);
-    } else {
-        ESP_LOGI(TAG, "slot %u: %.3f V < %.3f V, charging first",
-                 slot, v, threshold);
-        enter_state(slot, SLOT_STATE_CHARGE);
+    if (!cool_enough(slot, ch)) {
+        return;
     }
+    c->result.start_voltage_v = v;
+    ESP_LOGI(TAG, "slot %u: arrived at %.3f V, charging to full", slot, v);
+    enter_state(slot, SLOT_STATE_CHARGE);
 }
 
 static void tick_charge(uint8_t slot, const bts_channel_state_t *ch)
@@ -676,6 +734,15 @@ static void tick_charge(uint8_t slot, const bts_channel_state_t *ch)
 
     coulomb_update(&c->charge_cc, ch->sense_voltage_v, ch->sense_current_a,
                    ch->cell_temp_c, esp_timer_get_time());
+
+    /* NONE has no real capacity to compare with, only a nominal 1000 mAh. */
+    if (c->profile.chemistry != CELL_CHEM_NONE &&
+        c->charge_cc.mah > (double)c->profile.capacity_mah * CHARGE_LIMIT_FACTOR) {
+        ESP_LOGE(TAG, "slot %u: %.0f mAh into a %.0f mAh cell and still charging",
+                 slot, c->charge_cc.mah, c->profile.capacity_mah);
+        fail(slot, SLOT_FAULT_NOT_FULL);
+        return;
+    }
 
     /*
      * Termination: the BTS runs CC up to ChargeVoltageMax then CV, tapering
@@ -712,10 +779,43 @@ static void tick_rest(uint8_t slot, const bts_channel_state_t *ch)
     if (seconds_since(c->state_entered_us) < c->profile.rest_minutes * 60u) {
         return;
     }
-    if (ch->valid) {
-        /* The rested voltage after the charge is the discharge's true start. */
-        c->result.start_voltage_v = ch->sense_voltage_v;
+    if (!ch->valid) {
+        return;         /* no discharge on a voltage that was not read */
     }
+
+    /*
+     * The gate on the discharge: a full cell, rested, sits just under
+     * charge_v_max - 4.17 to 4.18 V for a VTC5 after 30 minutes. One below the
+     * threshold did not fill, or is discharging itself, and gets one more
+     * charge before it is failed.
+     */
+    const float v    = ch->sense_voltage_v;
+    const float full = c->profile.charge_v_max *
+                       (1.0f - c->profile.rest_tolerance_pct / 100.0f);
+    const bool  low  = v < full;
+    const bool  sure = held(c, low);
+    if (low) {
+        if (!sure) {
+            return;
+        }
+        if (c->topoffs < TOPOFF_RETRIES) {
+            if (!cool_enough(slot, ch)) {
+                return;
+            }
+            c->topoffs++;
+            ESP_LOGW(TAG, "slot %u: rested at %.3f V, under %.3f V - charging again",
+                     slot, v, full);
+            enter_state(slot, SLOT_STATE_CHARGE);
+        } else {
+            ESP_LOGE(TAG, "slot %u: rested at %.3f V, under %.3f V, after %u charges",
+                     slot, v, full, (unsigned)c->topoffs + 1u);
+            fail(slot, SLOT_FAULT_NOT_FULL);
+        }
+        return;
+    }
+
+    /* The rested voltage after the charge is the discharge's true start. */
+    c->result.start_voltage_v = v;
     enter_state(slot, SLOT_STATE_DISCHARGE);
 }
 
@@ -812,11 +912,16 @@ static void tick_discharge_rest(uint8_t slot, const bts_channel_state_t *ch,
     if (seconds_since(c->state_entered_us) < DISCHARGE_SETTLE_S) {
         return;
     }
-    if (ch->valid) {
+    /* Once: a cell that then waits to cool goes on recovering, and the figure is
+     * only comparable between cells if it is always taken after the same rest. */
+    if (ch->valid && c->result.rested_voltage_v == 0.0f) {
         c->result.rested_voltage_v = ch->sense_voltage_v;
     }
 
     if (c->config.auto_recharge_to_shipping && c->result.discharge_mah > 0.0f) {
+        if (!cool_enough(slot, ch)) {
+            return;
+        }
         /*
          * "add the % of recorded max discharge capacity by amperage counter
          * back into the cell" - the target is a fraction of what this test
@@ -1115,6 +1220,7 @@ typedef struct {
     bool              powered;          /* the start had been sent */
     bool              direct_charge;
     uint8_t           tries;
+    uint8_t           topoffs;          /* fills a pad byte: same size as v1 */
     uint32_t          test_s;
     uint32_t          phase_s;
     uint32_t          discharge_s;
@@ -1228,6 +1334,7 @@ static void run_checkpoint(uint8_t slot, const bts_channel_state_t *ch)
     b->powered             = powered;
     b->direct_charge       = c->direct_charge;
     b->tries               = 0;
+    b->topoffs             = c->topoffs;
     b->test_s              = test_elapsed_s(c);
     b->phase_s             = seconds_since(c->state_entered_us);
     b->discharge_s         = (uint32_t)coulomb_elapsed_s(&c->discharge_cc);
@@ -1287,6 +1394,7 @@ static bool restore_take(uint8_t slot, const bts_channel_state_t *ch, bool power
     c->fault               = SLOT_FAULT_NONE;
     c->direct_charge       = b->direct_charge;
     c->recharge_target_mah = b->recharge_target_mah;
+    c->topoffs             = b->topoffs;
     c->discharge_cc        = b->discharge_cc;
     c->charge_cc           = b->charge_cc;
     c->paused_since_us     = 0;
@@ -1585,6 +1693,7 @@ static void fill_status_locked(uint8_t slot, const bts_snapshot_t *snap,
     out->last_result = c->result;
 
     out->direct_charge         = c->direct_charge;
+    out->cooling               = c->cooling;
     out->bts_paused            = ch->paused;
     out->bts_wd_tripped        = ch->wd_tripped;
     out->bts_restored          = ch->restored;
@@ -1636,7 +1745,8 @@ static void fill_status_locked(uint8_t slot, const bts_snapshot_t *snap,
     case SLOT_STATE_DISCHARGE_REST:
         out->live_mah = c->discharge_cc.mah;
         out->live_mwh = c->discharge_cc.mwh;
-        out->progress = (float)out->state_elapsed_s / (float)DISCHARGE_SETTLE_S;
+        out->progress = fminf(1.0f, (float)out->state_elapsed_s /
+                                    (float)DISCHARGE_SETTLE_S);
         break;
     case SLOT_STATE_COMPLETE:
         out->live_mah = c->result.discharge_mah;
@@ -2067,6 +2177,7 @@ esp_err_t test_engine_start(uint8_t slot)
         c->fault               = SLOT_FAULT_NONE;
         c->result_saved        = false;
         c->recharge_target_mah = 0.0f;
+        c->topoffs             = 0;
         c->mode_issued_us      = 0;
         c->test_started_us     = esp_timer_get_time();
         c->paused_since_us     = 0;
@@ -2313,6 +2424,10 @@ esp_err_t test_engine_run_direct(uint8_t slot, bool charge)
     }
     if (ch->cmpss_trip || ch->gpio_trip) {
         return ESP_ERR_NOT_ALLOWED;
+    }
+    /* A bare run has no sequence to wait in, so it is refused, not held. */
+    if (charge && ch->cell_temp_c >= BTS_CHARGE_START_MAX_C) {
+        return ENGINE_ERR_TOO_HOT;
     }
 
     if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) {

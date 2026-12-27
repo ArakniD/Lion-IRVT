@@ -237,6 +237,15 @@ uint8_t bts_link_group_members(uint8_t slot);
  */
 void bts_snapshot_group_totals(bts_snapshot_t *snap);
 
+/*
+ * A cell is not put on charge at or above this. A cell warms by 5-6 degC on a 1C
+ * charge, so 35 keeps it clear of the 45 degC at which the test engine stops one
+ * (CHARGE_TEMP_MAX_C). The test engine waits for it to
+ * cool; bts_link_write_reg() refuses the start from anyone else, a degree higher
+ * so that the two never disagree over one reading.
+ */
+#define BTS_CHARGE_START_MAX_C  35.0f
+
 esp_err_t bts_link_read_reg(uint16_t reg_addr, float *out_value);
 esp_err_t bts_link_write_reg(uint16_t reg_addr, float value);
 

@@ -23,6 +23,21 @@ a calibration.
 
 ## Read this first
 
+> ### Status, firmware v0.5.1, 2026-12-26 - all eight slots, no extra power
+>
+> - **All eight slots discharge together at 7.8 A per slot without issue**, on
+>   VTC5 cells into the 48P4S bank on the input. That is about 62 A of cell
+>   current in total, and the NMC default of 3C for a 2600 mAh cell.
+> - **The ESP32 is stable without external power.** It runs from the board alone,
+>   with no USB cable plugged in as an extra supply. On v0.3.0 it browned out
+>   repeatedly (2026-11-17). Since then Wi-Fi is off while Bluetooth is
+>   connected and the slot LEDs run at 5% (v0.4.0).
+>
+> Both were seen in normal use on the bench unit. Two cautions remain: **a
+> firmware update over Wi-Fi still needs USB or a solid 5 V supply**, as it has
+> not been retried without one, and the ESP32 sometimes needs its reset pressed
+> after the board is powered up.
+
 > ### Hardware status, 2026-10-08 - converter verified, trip levels not
 >
 > Slot 1 has now run real current both ways on this firmware, and ended on its

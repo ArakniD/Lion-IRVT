@@ -67,9 +67,8 @@ typedef enum {
 /*
  * Per-chemistry electrical envelope.
  *
- * All voltages are per cell. The rest_tolerance_pct field drives the
- * "is this cell close enough to full to discharge immediately" decision in
- * the test engine.
+ * All voltages are per cell. The rest_tolerance_pct field is the test engine's
+ * gate on the discharge: is this cell, charged and rested, really full?
  */
 typedef struct {
     char  name[CELL_NAME_MAX];
@@ -83,9 +82,10 @@ typedef struct {
     float temp_min_c;
     float temp_max_c;
     /*
-     * How close to charge_v_max a rested cell must sit before the engine is
-     * willing to skip the top-up charge and discharge immediately. Expressed
-     * as a percentage of charge_v_max.
+     * How far below charge_v_max a cell may sit, after the charge and the
+     * rest, and still be discharged. A percentage of charge_v_max. It depends
+     * on the chemistry: a full LFP cell relaxes much further than an NMC one.
+     * 100 turns the check off.
      */
     float rest_tolerance_pct;
     uint32_t rest_minutes;      /* settle time after a charge        */
