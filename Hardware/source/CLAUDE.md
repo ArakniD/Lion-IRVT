@@ -1,17 +1,16 @@
 <!-- DO NOT EDIT - This part is automatically generated. -->
 
-# Agent Guidelines
+## CCStudio IDE Folders
 
-## CCStudio IDE Installation Directory
-
-CCStudio IDE is installed at `C:/ti/ccs2101`. Save it as `{ccs-install-dir}` for the session — scripts and tools will need it.
+Remember for the session (needed by scripts and tools):
+- `{ccs-resources-ai-dir}` = `C:/ti/ccs2101/ccs/theia/resources/ai` (AI resources)
+- `{ccs-install-dir}` = `C:/ti/ccs2101` (CCStudio IDE installation)
 
 ## MANDATORY Pre-Task Requirement (DO NOT SKIP)
 
-**CRITICAL - NO EXCEPTIONS**: Before ANY CCS/Texas Instruments-related task (even simple ones), you MUST read `C:/ti/ccs2101/ccs/theia/resources/ai/CCS.md`. This file includes information on how to interact with CCS as well as device-specific information (UART backchannel pins, LED setup, transmit best practices, etc.). 
+**CRITICAL - NO EXCEPTIONS**: Before ANY CCStudio/Texas Instruments-related task (even simple ones), you MUST load the central guide at `{ccs-resources-ai-dir}/CCS.md`. It explains how to interact with CCStudio for VS Code and has device-specific information.
 
-Do NOT call any ccs-project, ccs-debug, ccs-sysconfig, or ccs-serial MCP tools until CCS.md has been read.
-
+Do NOT call any MCP tools until the central guide has been read.
 
 <!-- DO NOT EDIT - This part is automatically generated. -->
 
