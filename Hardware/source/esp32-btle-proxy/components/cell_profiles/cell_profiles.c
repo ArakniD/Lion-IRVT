@@ -309,6 +309,7 @@ esp_err_t cell_profile_resolve(cell_chemistry_t chem,
                                float capacity_mah_override,
                                float charge_c,
                                float discharge_c,
+                               float unit_max_a,
                                cell_resolved_profile_t *out)
 {
     if (out == NULL) {
@@ -387,8 +388,8 @@ esp_err_t cell_profile_resolve(cell_chemistry_t chem,
     }
 
     /* Then the unit envelope. */
-    out->charge_current_a    = clampf(out->charge_current_a,    0.0f, BTS_UNIT_MAX_CURRENT_A);
-    out->discharge_current_a = clampf(out->discharge_current_a, 0.0f, BTS_UNIT_MAX_CURRENT_A);
+    out->charge_current_a    = clampf(out->charge_current_a,    0.0f, unit_max_a);
+    out->discharge_current_a = clampf(out->discharge_current_a, 0.0f, unit_max_a);
     out->charge_v_max        = clampf(out->charge_v_max,        0.0f, BTS_UNIT_MAX_VOLTAGE_V);
     out->discharge_v_min     = clampf(out->discharge_v_min,     0.0f, BTS_UNIT_MAX_VOLTAGE_V);
 

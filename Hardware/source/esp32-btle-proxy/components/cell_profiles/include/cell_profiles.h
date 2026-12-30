@@ -164,12 +164,16 @@ esp_err_t cell_model_custom_delete(const char *name);
  * so a partially-aged cell can be tested against its real capacity.
  *
  * charge_c / discharge_c of 0 mean "use the chemistry default".
+ *
+ * unit_max_a is the most the unit can deliver to this cell:
+ * BTS_UNIT_MAX_CURRENT_A, times the slots that share it in a group.
  */
 esp_err_t cell_profile_resolve(cell_chemistry_t chem,
                                const char *model_name,
                                float capacity_mah_override,
                                float charge_c,
                                float discharge_c,
+                               float unit_max_a,
                                cell_resolved_profile_t *out);
 
 /*

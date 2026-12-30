@@ -266,10 +266,10 @@
 // Slot grouping supervision
 //=============================================================================
 //
-// In a grouped mode only the lowest-numbered slot closes the control loop;
-// the rest mirror its duty. Each follower's own internal-ADC voltage is
-// compared against the leader's, so a cell that falls out of the group -
-// disconnected, or simply drifting - is caught and the whole group stopped.
+// In a grouped mode every slot regulates its own share of the current, and
+// only the lowest-numbered one the voltage. Each follower's own internal-ADC
+// voltage is compared against the leader's, so a member whose output comes off
+// the common one is caught and the whole group stopped.
 //
 // The tolerance is a percentage of the leader's voltage with an absolute
 // floor, because a pure percentage collapses to nothing near 0 V.

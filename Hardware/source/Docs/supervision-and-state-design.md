@@ -846,8 +846,8 @@ against the ~7 s the earlier figure implied. Short against a real charge
 either way, which is the point of expressing it in passes.
 
 **In a group, only the leader decides, and it ends the whole group.**
-Followers mirror the leader's duty and run no controller, so a follower's own
-reading is not a control input and must not end anything by itself. This is
+It is the one that senses the cell's voltage and holds `V_MAX`. A charge ends on
+the cell's current, the sum of the members, against the whole `I_MIN`. This is
 the same propagation start and stop already use.
 
 `slotFinish()` is deliberately distinct from `slotStop()`: same converter

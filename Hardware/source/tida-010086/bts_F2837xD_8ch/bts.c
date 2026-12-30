@@ -43,6 +43,7 @@ uint16_t btsSlotLeader[PWM_CH_MAX]     = {0, 1, 2, 3, 4, 5, 6, 7};
 uint16_t btsSlotIsLeader[PWM_CH_MAX]   = {1, 1, 1, 1, 1, 1, 1, 1};
 uint16_t btsSlotEnabled[PWM_CH_MAX]    = {1, 1, 1, 1, 1, 1, 1, 1};
 uint16_t btsGroupMembers[PWM_CH_MAX]   = {1, 1, 1, 1, 1, 1, 1, 1};
+float32_t btsGroupCvGain[PWM_CH_MAX];           // set by BTS_initSlotGrouping()
 uint16_t btsSlotUsesIntAdc[PWM_CH_MAX] = {0, 0, 0, 0, 0, 0, 0, 0};
 
 //
@@ -200,6 +201,7 @@ void BTS_initSlotGrouping(uint16_t mode, uint16_t enable)
         // to hold a sane one even though it will never run.
         //
         btsGroupMembers[ch] = (members > 0U) ? members : 1U;
+        btsGroupCvGain[ch]  = (float32_t)1.0 / (float32_t)btsGroupMembers[ch];
     }
 }
 
@@ -697,6 +699,8 @@ volatile int16_t   BTS_dbgSwTripRaw[NUM_CHANNELS];
 #pragma CODE_SECTION(BTS_updateReference,"ramfuncs");
 void BTS_updateReference(BTS_userInput *userInput, BTS_ctrlLoopVariable *ctrlLoopVariable)
 {
+    uint16_t leader = btsSlotLeader[ctrlLoopVariable - BTS_ctrlLoopVariables];
+
     //
     // Calibration is a per-channel runtime state, not the compile-time
     // switch it used to be: one slot drives a reference while the other
@@ -755,8 +759,14 @@ void BTS_updateReference(BTS_userInput *userInput, BTS_ctrlLoopVariable *ctrlLoo
     // releasing mid-run, which used to restart straight onto the full
     // setpoint from the seed duty.
     //
+    // A follower also ramps with its leader, which holds it off while tripped.
+    // A1 updates the followers before their leader, so this sees the leader's
+    // trip before the leader's own update releases it.
+    //
 #if(BTS_TRIP_CODE)
-    if ((userInput->enable_logic != 0U) && (ctrlLoopVariable->tripFlag != 0U)) {
+    if ((userInput->enable_logic != 0U) &&
+        ((ctrlLoopVariable->tripFlag != 0U) ||
+         (BTS_ctrlLoopVariables[leader].tripFlag != 0U))) {
         userInput->startRamp_pu = (float32_t)0.0;
     }
 #endif
@@ -774,7 +784,9 @@ void BTS_updateReference(BTS_userInput *userInput, BTS_ctrlLoopVariable *ctrlLoo
     // average with the synchronous rectifier still switching, before the
     // gates are released.
     //
-    ctrlLoopVariable->ioutRef_pu *= userInput->stopRamp_pu;
+    // Only a leader is ever asked to stop, so its ramp is the group's.
+    //
+    ctrlLoopVariable->ioutRef_pu *= BTS_userInputs[leader].stopRamp_pu;
 
     //
     // SOFT START: the same scale on the way up. A start or a resume sets

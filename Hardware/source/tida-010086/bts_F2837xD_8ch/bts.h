@@ -116,6 +116,7 @@ extern uint16_t btsSlotIsLeader[];
 extern uint16_t btsSlotEnabled[];
 extern uint16_t btsSlotUsesIntAdc[];
 extern uint16_t btsGroupMembers[];
+extern float32_t btsGroupCvGain[];
 
 void BTS_initSlotGrouping(uint16_t mode, uint16_t enable);
 
@@ -416,7 +417,12 @@ static inline void BTS_updateHrpwmMepScaleFactor(void)
 }
 
 
-static inline void BTS_tripEpwm(uint32_t EPWM_BASE, BTS_DCL_CTRL_TYPE* ctrl_cc, BTS_ctrlLoopVariable *ctrlLoopVariable, int16_t current_16b)
+//
+// leader is the slot's group leader, itself when it is not a follower. A
+// follower is off in every pass its leader is off, whatever put the leader
+// there, and is seeded afresh when it comes back.
+//
+static inline void BTS_tripEpwm(uint32_t EPWM_BASE, BTS_DCL_CTRL_TYPE* ctrl_cc, BTS_ctrlLoopVariable *ctrlLoopVariable, const BTS_ctrlLoopVariable *leader, int16_t current_16b)
 {
 
 #if(BTS_OCP_TRIGGER)
@@ -430,7 +436,7 @@ static inline void BTS_tripEpwm(uint32_t EPWM_BASE, BTS_DCL_CTRL_TYPE* ctrl_cc, 
 
 #endif
 
-    if(ctrlLoopVariable->tripFlag ){
+    if((ctrlLoopVariable->tripFlag | leader->tripFlag) != 0U){
         //FORCE TRIP
         EPWM_forceTripZoneEvent(EPWM_BASE,EPWM_TZ_FORCE_EVENT_OST);
         EPWM_setTripZoneAction(EPWM_BASE,  EPWM_TZ_ACTION_EVENT_TZA,EPWM_TZ_ACTION_LOW);
@@ -765,36 +771,20 @@ static inline void BTS_ctrlDirection(uint32_t EPWM_BASE, BTS_ctrlLoopVariable *c
     //
 }
 
-#pragma FUNC_ALWAYS_INLINE(BTS_ctrlISR)
-static inline void BTS_ctrlISR(BTS_DCL_CTRL_TYPE* ctrl_cc, BTS_DCL_CTRL_TYPE* ctrl_cv, uint32_t EPWM_BASE, BTS_ctrlLoopVariable *ctrlLoopVariable, int16_t current_16b, int16_t voltage_16b, int16_t currentRaw_16b){
-
-    //
-    // TWO current readings, for two different jobs.
-    //
-    //   currentRaw_16b  this DRDY's sample, unfiltered. The software
-    //                   over-current trip and the reverse-current guard in
-    //                   BTS_ctrlDirection() use it - a protection test must
-    //                   not wait for an average to catch up.
-    //   current_16b     the BTS_CC_AVG_N rolling mean. The CC loop's error
-    //                   is formed on this.
-    //
-    // voltage_16b is already the ~100 Hz CV input; nothing here needs the
-    // raw voltage. See BTS_conditionCtrlInputs().
-    //
-#if(BTS_TRIP_CODE)
-    BTS_tripEpwm(EPWM_BASE, ctrl_cc, ctrlLoopVariable, currentRaw_16b);
-
-#endif
-
-
-    ctrlLoopVariable->ioutSense_pu= (float32_t)((int16_t)current_16b)/32768.0f;
-    ctrlLoopVariable->voutSense_pu= (float32_t)((int16_t)voltage_16b)/32768.0f;
-
-
-#if(BTS_ISR_MODE == BTS_ISR_MODE_CLOSED_LOOP)
-
+//
+// The current setpoint of a slot that regulates its own voltage: every slot in
+// independent mode, and the leader of a group.
+//
+// cvGain scales the CV error. All N members of a group act on the leader's
+// taper, so the cell sees N times the current step and the loop would have N
+// times the gain it was designed for; 1/N puts it back. It is 1.0 for a slot on
+// its own.
+//
+#pragma FUNC_ALWAYS_INLINE(BTS_ctrlSetpoint)
+static inline void BTS_ctrlSetpoint(BTS_DCL_CTRL_TYPE* ctrl_cv, BTS_ctrlLoopVariable *ctrlLoopVariable, float32_t cvGain){
 
 #if((BTS_ISR_CL_MODE == BTS_ISR_CL_MODE_CCCV)|| (BTS_ISR_CL_MODE == BTS_ISR_CL_MODE_CV))
+    float32_t ekCv;
 
     //
     // The CV setpoint. In a tuning build SFRA perturbs this instead, but only
@@ -806,7 +796,8 @@ static inline void BTS_ctrlISR(BTS_DCL_CTRL_TYPE* ctrl_cc, BTS_DCL_CTRL_TYPE* ct
         ctrlLoopVariable->voutSet_pu= ctrlLoopVariable->voutRef_pu;
     }
     ctrlLoopVariable->ek_cv_pu = ctrlLoopVariable->direction_coeff *(ctrlLoopVariable->voutSet_pu - ctrlLoopVariable->voutSense_pu);
-    ctrlLoopVariable->uk_cv_pu = BTS_DCL_RUN_IMMEDIATE(ctrl_cv, ctrlLoopVariable->ek_cv_pu);
+    ekCv = ctrlLoopVariable->ek_cv_pu * cvGain;
+    ctrlLoopVariable->uk_cv_pu = BTS_DCL_RUN_IMMEDIATE(ctrl_cv, ekCv);
 
     //
     // The CV output is a MAGNITUDE in the slot's own direction, clamped to
@@ -839,7 +830,7 @@ static inline void BTS_ctrlISR(BTS_DCL_CTRL_TYPE* ctrl_cc, BTS_DCL_CTRL_TYPE* ct
     if (BTS_DCL_RUN_CLAMP(&(ctrlLoopVariable->uk_cv_pu),
                           ctrlLoopVariable->ioutRef_pu, (float32_t)0.0) == 0) {
         BTS_DCL_RUN_PARTIAL(ctrl_cv,
-                            ctrlLoopVariable->ek_cv_pu,
+                            ekCv,
                             ctrlLoopVariable->uk_cv_pu);
     }
 
@@ -894,6 +885,16 @@ static inline void BTS_ctrlISR(BTS_DCL_CTRL_TYPE* ctrl_cc, BTS_DCL_CTRL_TYPE* ct
     if (ctrlLoopVariable->ctrlMode_logic == 0U) {
         ctrl_cv->x1 = ctrlLoopVariable->ioutRef_pu;
         ctrl_cv->x2 = -(ctrlLoopVariable->ioutRef_pu * ctrl_cv->a2);
+        ctrlLoopVariable->cvTaper_pu = (float32_t)1.0;
+    } else {
+        //
+        // A ratio, not the setpoint itself: ioutSet_pu is in the leader's own
+        // current calibration, and each follower has its own.
+        //
+        ctrlLoopVariable->cvTaper_pu =
+            (ctrlLoopVariable->ioutRef_pu > (float32_t)1.0e-6)
+                ? (ctrlLoopVariable->uk_cv_pu / ctrlLoopVariable->ioutRef_pu)
+                : (float32_t)0.0;
     }
 
     ctrlLoopVariable->ioutSet_pu = ctrlLoopVariable->direction_coeff *
@@ -909,9 +910,61 @@ static inline void BTS_ctrlISR(BTS_DCL_CTRL_TYPE* ctrl_cc, BTS_DCL_CTRL_TYPE* ct
         ctrlLoopVariable->ioutSet_pu = ctrlLoopVariable->direction_coeff* ctrlLoopVariable->ioutRef_pu;
     }
     ctrlLoopVariable->ctrlMode_logic=0;
+    ctrlLoopVariable->cvTaper_pu = (float32_t)1.0;
+
+#endif
+}
+
+//
+// One pass of a slot's control loop.
+//
+// EVERY MEMBER OF A GROUP RUNS THIS ON ITS OWN CURRENT. Members used to copy
+// the leader's duty, but the same duty is not the same current: each
+// converter's depends on its own resistance and dead time. The duty also
+// followed the leader down when the leader tripped, which turned the followers'
+// low sides on into a charged cell.
+//
+// What a follower takes from its leader is only what must be shared: whether
+// the group is off (BTS_tripEpwm), and how far the CV loop has tapered the
+// current. Its reference is its own share, in its own calibration, already
+// carrying the group's ramps - see BTS_updateReference(). In a group that spans
+// both ADS131M08s the leader's values are up to one sample, 31 us, old.
+//
+#pragma FUNC_ALWAYS_INLINE(BTS_ctrlISR)
+static inline void BTS_ctrlISR(BTS_DCL_CTRL_TYPE* ctrl_cc, BTS_DCL_CTRL_TYPE* ctrl_cv, uint32_t EPWM_BASE, BTS_ctrlLoopVariable *ctrlLoopVariable, const BTS_ctrlLoopVariable *leader, float32_t cvGain, int16_t current_16b, int16_t voltage_16b, int16_t currentRaw_16b){
+
+    //
+    // TWO current readings, for two different jobs.
+    //
+    //   currentRaw_16b  this DRDY's sample, unfiltered. The software
+    //                   over-current trip and the reverse-current guard in
+    //                   BTS_ctrlDirection() use it - a protection test must
+    //                   not wait for an average to catch up.
+    //   current_16b     the BTS_CC_AVG_N rolling mean. The CC loop's error
+    //                   is formed on this.
+    //
+    // voltage_16b is already the ~100 Hz CV input; nothing here needs the
+    // raw voltage. See BTS_conditionCtrlInputs().
+    //
+#if(BTS_TRIP_CODE)
+    BTS_tripEpwm(EPWM_BASE, ctrl_cc, ctrlLoopVariable, leader, currentRaw_16b);
 
 #endif
 
+
+    ctrlLoopVariable->ioutSense_pu= (float32_t)((int16_t)current_16b)/32768.0f;
+    ctrlLoopVariable->voutSense_pu= (float32_t)((int16_t)voltage_16b)/32768.0f;
+
+
+#if(BTS_ISR_MODE == BTS_ISR_MODE_CLOSED_LOOP)
+
+    if (ctrlLoopVariable == leader) {
+        BTS_ctrlSetpoint(ctrl_cv, ctrlLoopVariable, cvGain);
+    } else {
+        ctrlLoopVariable->ctrlMode_logic = leader->ctrlMode_logic;
+        ctrlLoopVariable->ioutSet_pu = ctrlLoopVariable->direction_coeff *
+            ctrlLoopVariable->ioutRef_pu * leader->cvTaper_pu;
+    }
 
 #if((BTS_ISR_CL_MODE == BTS_ISR_CL_MODE_CCCV)||(BTS_ISR_CL_MODE == BTS_ISR_CL_MODE_CV)||(BTS_ISR_CL_MODE == BTS_ISR_CL_MODE_CC))
 
@@ -989,11 +1042,10 @@ static inline void BTS_ctrlISR(BTS_DCL_CTRL_TYPE* ctrl_cc, BTS_DCL_CTRL_TYPE* ct
 //
 // Runs one slot's share of the control ISR.
 //
-// A disabled slot is held down. A group leader closes its loop as usual. A
-// follower does not run a controller at all - it mirrors whatever duty its
-// leader just computed, which is what makes the group act as one converter.
-// The interleave between them comes from the ePWM phase configured at init,
-// not from anything done here.
+// A disabled slot is held off. Every other slot closes a loop on its own
+// current; in a group only the leader also regulates the voltage - see
+// BTS_ctrlISR(). The interleave between the members comes from the ePWM phase
+// configured at init, not from anything done here.
 //
 //
 // 1 while a slot is actively driving its rail toward the ADS reading.
@@ -1073,6 +1125,13 @@ static inline void BTS_runSlot(uint16_t ch, BTS_DCL_CTRL_TYPE* ctrl_cc,
                             &current_16b, &voltage_16b);
 
     if (btsSlotEnabled[ch] == 0U) {
+        //
+        // Both gates forced low, as on any idle slot. Zero duty alone is not
+        // off: the deadband drives the low side as the inverse of the high
+        // side, so it held the low side ON, across whatever cell was on that
+        // slot's output - the group's own cell, in a part-filled group.
+        //
+        EPWM_forceTripZoneEvent(EPWM_BASE, EPWM_TZ_FORCE_EVENT_OST);
         BTS_HAL_updateDuty(EPWM_BASE, (float32_t)0.0, (float32_t)0.0);
         return;
     }
@@ -1109,29 +1168,11 @@ static inline void BTS_runSlot(uint16_t ch, BTS_DCL_CTRL_TYPE* ctrl_cc,
             voltage_16b = BTS_cellVoltageAsCtrl16b(&BTS_measValues[ch],
                                                    &BTS_userInputs[ch]);
         }
-        BTS_ctrlISR(ctrl_cc, ctrl_cv, EPWM_BASE, ctrlLoopVariable,
-                    current_16b, voltage_16b, currentRaw_16b);
-    } else {
-        const BTS_ctrlLoopVariable *leader =
-            &BTS_ctrlLoopVariables[btsSlotLeader[ch]];
-
-        //
-        // Follow the leader's duty, but keep this slot's own trip logic live
-        // so its over-current protection still bites independently.
-        //
-#if(BTS_TRIP_CODE)
-        BTS_tripEpwm(EPWM_BASE, ctrl_cc, ctrlLoopVariable, currentRaw_16b);
-#endif
-        ctrlLoopVariable->ioutSense_pu = (float32_t)current_16b / (float32_t)32768.0;
-        ctrlLoopVariable->voutSense_pu = (float32_t)voltage_16b / (float32_t)32768.0;
-        ctrlLoopVariable->dutySet_pu   = leader->dutySet_pu;
-        ctrlLoopVariable->dutyH_pu     = leader->dutyH_pu;
-        ctrlLoopVariable->dutyL_pu     = leader->dutyL_pu;
-
-        if (ctrlLoopVariable->tripFlag == 0U) {
-            BTS_HAL_updateDuty(EPWM_BASE, leader->dutyH_pu, leader->dutyL_pu);
-        }
     }
+
+    BTS_ctrlISR(ctrl_cc, ctrl_cv, EPWM_BASE, ctrlLoopVariable,
+                &BTS_ctrlLoopVariables[btsSlotLeader[ch]], btsGroupCvGain[ch],
+                current_16b, voltage_16b, currentRaw_16b);
 }
 #pragma FUNC_ALWAYS_INLINE(BTS_ISR_SFRA)
 static inline void BTS_ISR_SFRA(void){
@@ -1183,7 +1224,8 @@ static inline void BTS_ISR_SFRA(void){
         BTS_conditionCtrlInputs(&BTS_measValues_chx, BTS_ADC_current,
                                 BTS_ADC_voltage, &sfraI_16b, &sfraV_16b);
         BTS_ctrlISR(&BTS_ctrl_cc_chx, &BTS_ctrl_cv_chx, EPWMx_BASE,
-                    &BTS_ctrlLoopVariable_chx, sfraI_16b, sfraV_16b,
+                    &BTS_ctrlLoopVariable_chx, &BTS_ctrlLoopVariable_chx,
+                    (float32_t)1.0, sfraI_16b, sfraV_16b,
                     (int16_t)BTS_ADS131_SIGN_EXTEND(BTS_ADC_current));
     }
 

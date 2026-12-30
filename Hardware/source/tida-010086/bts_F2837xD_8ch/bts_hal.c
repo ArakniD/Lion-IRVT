@@ -686,9 +686,9 @@ extern volatile uint32_t startup_enable;
 // ALL SWITCHES OFF READS AS DIP 4. With no input low the 148 outputs H H H,
 // which is exactly what input 0 - DIP 4 - produces, and only GS could tell
 // them apart. So an unstrapped board decodes to setting 3 on both straps:
-// MODE 3 (all eight slots as one group) and ENABLE 3 (slots 1-4). That is a
-// partial group, so its hardware trips are left unrouted and it cannot run a
-// sensible test. Strap the board.
+// MODE 3 (all eight slots as one group) and ENABLE 3 (slots 1-4): four slots
+// that share one cell and take their current from slot 1. Never with a cell in
+// each. Strap the board.
 //
 // ONE SWITCH AT A TIME. With two on, the 148 reports only the
 // higher-numbered input, and nothing here can tell.
@@ -1775,8 +1775,8 @@ static uint16_t btsTripRoute[8] = {
 // rest of the trip plumbing - that runs from BTS_HAL_setupDevice(), long
 // before the strap pins have even been configured as inputs.
 //
-// WHAT GROUPING MEANS FOR A TRIP. Slots in a group share one load and one
-// control loop, so an over-current on any member makes every member unsafe.
+// WHAT GROUPING MEANS FOR A TRIP. Slots in a group share one load, so an
+// over-current on any member makes every member unsafe.
 // The grouped routing gives each group ONE X-BAR trip output carrying the OR
 // of that group's comparators, and points every ePWM in the group at it - so
 // all of them trip in the same switching cycle, in hardware, with no software
@@ -1794,25 +1794,15 @@ static uint16_t btsTripRoute[8] = {
 //
 // The group leader's TRIPn is the one used, matching BTS_GROUP_LEADER().
 //
-// A PARTIAL GROUP IS NOT A GROUP. If the ENABLE strap masks off any member of
-// a group, the WHOLE group is left unrouted and unarmed - not just the masked
-// slot.
+// A PART-FILLED GROUP is made of the members that are enabled, and exactly
+// those are ORed. The group runs without the rest - each member regulates its
+// own current, and the total is divided by the enabled ones - so it needs its
+// comparators like any other. It used to be left with none at all.
 //
-// Two reasons, and the second is the one that matters:
-//
-//   A disabled slot's sense chain is unpowered. It floats near 0 V, which on
-//   a 1.25 V-centred chain reads as -10 A, past the low comparator. Including
-//   it in the group's OR would trip the group the instant the trips armed.
-//
-//   Including the others but not it would be worse. The members of a group
-//   share one load and one control loop; a group missing a member cannot
-//   safely run at all, so arming protection on the survivors would suggest
-//   the group is usable when it is not.
-//
-// This matches the ENABLE strap's own semantics: it masks off the HIGHEST
-// slots, so disabling slot 8 disables the pair 7-8, the quad 5-8 and the
-// octet 1-8 - the groupings that contained it - while leaving the lower
-// groups fully intact and protected.
+// A masked member stays out of the OR: its sense chain may be unpowered and
+// floating near 0 V, which on a 1.25 V-centred chain reads as -10 A, past the
+// low comparator, and would trip the group the instant the trips armed. Its
+// own gates are held off by BTS_runSlot().
 //
 //
 // Configures one slot's trip zone, and its Digital Compare path.
@@ -2410,47 +2400,33 @@ void BTS_HAL_setupTripRouting(uint16_t groupSize, uint16_t slotEnable)
         XBAR_TripNum trip        = btsTripNum[leader];
         uint32_t     muxMask     = 0UL;
         uint16_t     contributors = 0U;
-        bool         groupUsable  = true;
 
         //
         // Build this group's OR. XBAR_setEPWMMuxConfig() selects the source
         // within each mux and must be called per mux; XBAR_enableEPWMMux()
         // then enables them together, which is where the OR happens.
-        //
-        //
-        // A group is all-or-nothing: one masked or compiled-out member and
-        // the whole group goes unrouted. See the note above.
+        // Every member that contributes also listens. A masked or compiled-out
+        // one does neither, and its trip zone stays masked.
         //
         for (member = leader; member < (leader + groupSize); member++) {
+            uint16_t cmpss;
+
             if (!tripHwEnabled[member] || !BTS_SLOT_ENABLED(member, slotEnable)) {
-                groupUsable = false;
-                break;
+                btsTripRoute[member] = BTS_TRIP_ROUTE_NONE;
+                continue;
             }
-        }
 
-        if (groupUsable) {
-            for (member = leader; member < (leader + groupSize); member++) {
-                //
-                // The member's OWN comparator, the one its current-sense net
-                // reaches - not CMPSS<member + 1>. CMPSSn is entry n-1 of the
-                // mux tables.
-                //
-                uint16_t cmpss = btsSlotCmpss[member] - 1U;
+            //
+            // The member's OWN comparator, the one its current-sense net
+            // reaches - not CMPSS<member + 1>. CMPSSn is entry n-1 of the
+            // mux tables.
+            //
+            cmpss = btsSlotCmpss[member] - 1U;
 
-                XBAR_setEPWMMuxConfig(trip, btsCmpssMuxCfg[cmpss]);
-                muxMask |= btsCmpssMuxMask[cmpss];
-                contributors++;
-            }
-        }
-
-        //
-        // Record where each member of this group listens. A group with no
-        // contributing comparator is left unrouted rather than pointed at an
-        // unconfigured trip output, so its trip zone stays masked.
-        //
-        for (member = leader; member < (leader + groupSize); member++) {
-            btsTripRoute[member] = (contributors > 0U) ? leader
-                                                       : BTS_TRIP_ROUTE_NONE;
+            XBAR_setEPWMMuxConfig(trip, btsCmpssMuxCfg[cmpss]);
+            muxMask |= btsCmpssMuxMask[cmpss];
+            contributors++;
+            btsTripRoute[member] = leader;
         }
 
         if (contributors > 0U) {

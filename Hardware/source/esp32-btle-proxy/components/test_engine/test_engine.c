@@ -1926,11 +1926,15 @@ esp_err_t test_engine_resolve(uint8_t slot, const slot_config_t *config,
     if (config == NULL || out == NULL || slot >= SLOT_COUNT) {
         return ESP_ERR_INVALID_ARG;
     }
+    /* Per slot, times the slots in a group: the leader's current is a total. */
+    const float unit_imax = BTS_UNIT_MAX_CURRENT_A * (float)bts_link_group_members(slot);
+
     esp_err_t err = cell_profile_resolve(config->chemistry,
                                          config->model_name,
                                          config->capacity_mah,
                                          config->charge_c,
                                          config->discharge_c,
+                                         unit_imax,
                                          out);
     if (err != ESP_OK) {
         return err;
@@ -1942,8 +1946,6 @@ esp_err_t test_engine_resolve(uint8_t slot, const slot_config_t *config,
      * front panel makes a big number easy to dial in by accident.
      */
     const cell_model_t *model = cell_model_find(config->model_name);
-    /* Per slot, times the slots in a group: the leader's current is a total. */
-    const float unit_imax = BTS_UNIT_MAX_CURRENT_A * (float)bts_link_group_members(slot);
     const float chg_cap = (model && model->charge_current_max_a > 0.0f)
                               ? fminf(model->charge_current_max_a, unit_imax)
                               : unit_imax;

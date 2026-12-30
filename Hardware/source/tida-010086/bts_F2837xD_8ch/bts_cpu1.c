@@ -56,6 +56,7 @@ static void slotSoftStartArm(uint16_t ch);
 static void slotFinish(uint16_t ch);
 static void slotStop(uint16_t ch);
 static void servicePreChargeBalance(void);
+static void groupMirrorPreCharge(void);
 static void serviceDivergenceFault(void);
 
 //
@@ -85,6 +86,20 @@ static uint16_t softStartRetries[NUM_CHANNELS];
 static uint16_t softStartHold[NUM_CHANNELS];
 static uint16_t divergeDwell[NUM_CHANNELS];
 static uint16_t softStartElapsed[NUM_CHANNELS];
+
+//
+// Base of the comparator that watches each slot's current.
+//
+static const uint32_t btsSlotCmpssBase[NUM_CHANNELS] = {
+    CMPSS1_BASE + (BTS_TRP_CMPSS_CH1 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
+    CMPSS1_BASE + (BTS_TRP_CMPSS_CH2 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
+    CMPSS1_BASE + (BTS_TRP_CMPSS_CH3 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
+    CMPSS1_BASE + (BTS_TRP_CMPSS_CH4 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
+    CMPSS1_BASE + (BTS_TRP_CMPSS_CH5 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
+    CMPSS1_BASE + (BTS_TRP_CMPSS_CH6 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
+    CMPSS1_BASE + (BTS_TRP_CMPSS_CH7 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
+    CMPSS1_BASE + (BTS_TRP_CMPSS_CH8 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
+};
 
 //
 // How long a termination condition must hold. C1 is nominally 10 Hz but was
@@ -501,6 +516,89 @@ static void slotStop(uint16_t ch)
 }
 
 //
+// ==================== Groups ====================
+//
+// The members of a group feed one cell from one leader's commands, so they
+// stop together and run on the same settings. A slot in independent mode is a
+// group of one, and all of these then act on that slot alone.
+//
+static uint16_t slotInGroup(uint16_t ch, uint16_t leader)
+{
+    return ((btsSlotLeader[ch] == leader) && (btsSlotEnabled[ch] != 0U)) ? 1U : 0U;
+}
+
+//
+// Stops the whole group ch belongs to. Every stop goes through this, unless it
+// already loops over the members: one that stops a single slot leaves the rest
+// of its group running on the same cell.
+//
+static void slotGroupStop(uint16_t ch)
+{
+    uint16_t leader = btsSlotLeader[ch];
+    uint16_t m;
+
+    for (m = 0; m < NUM_CHANNELS; m++) {
+        if (slotInGroup(m, leader) != 0U) {
+            slotStop(m);
+        }
+    }
+}
+
+//
+// Gives a follower its leader's settings. iref_A is already the per-slot share,
+// so it is copied, not divided again; the voltages are the same for slots in
+// parallel. The seed duty is Vout/Vin, which the members share too, and the
+// leader's sense wires are the ones on the cell.
+//
+static void slotFollowLeader(uint16_t m)
+{
+    const BTS_userInput *from = &BTS_userInputs[btsSlotLeader[m]];
+    BTS_userInput       *to   = &BTS_userInputs[m];
+
+    to->vref_charge_V    = from->vref_charge_V;
+    to->vref_discharge_V = from->vref_discharge_V;
+    to->iref_A           = from->iref_A;
+    to->iref_cuttout_A   = from->iref_cuttout_A;
+    to->direction_logic  = from->direction_logic;
+    to->dutyRef_pu       = from->dutyRef_pu;
+}
+
+//
+// The current of the cell a leader's group is on: the sum of its members.
+//
+static float32_t groupCurrent_A(uint16_t leader)
+{
+    float32_t sum = (float32_t)0.0;
+    uint16_t  m;
+
+    for (m = 0; m < NUM_CHANNELS; m++) {
+        if (slotInGroup(m, leader) != 0U) {
+            sum += BTS_measValues[m].Isense_A;
+        }
+    }
+    return sum;
+}
+
+//
+// The largest current any member of a leader's group carries, either way.
+//
+static float32_t groupPeakCurrent_A(uint16_t leader)
+{
+    float32_t peak = (float32_t)0.0;
+    uint16_t  m;
+
+    for (m = 0; m < NUM_CHANNELS; m++) {
+        if (slotInGroup(m, leader) != 0U) {
+            float32_t i_A = fabsf(BTS_measValues[m].Isense_A);
+            if (i_A > peak) {
+                peak = i_A;
+            }
+        }
+    }
+    return peak;
+}
+
+//
 // ==================== Pre-charge balance lifecycle ====================
 //
 // Arms a slot to watch for a cell approaching its contacts. The converter
@@ -866,6 +964,13 @@ static void slotSoftStartArm(uint16_t ch)
                                   EPWM_TZ_OST_FLAG_OST1 | EPWM_TZ_OST_FLAG_OST2 |
                                   EPWM_TZ_OST_FLAG_DCAEVT1);
     EPWM_clearTripZoneFlag(epwmBase, EPWM_TZ_FLAG_DCAEVT1 | EPWM_TZ_INTERRUPT);
+
+    //
+    // The comparator's own latch trips nothing. It is what tells epwmTripISR()
+    // which member of a group tripped, so it must not hold an old one either.
+    //
+    CMPSS_clearFilterLatchHigh(btsSlotCmpssBase[ch]);
+    CMPSS_clearFilterLatchLow(btsSlotCmpssBase[ch]);
 }
 
 //
@@ -901,19 +1006,33 @@ static void serviceSoftStart(void)
 }
 
 //
-// Requests a soft stop. If the stage is not actually driving there is
-// nothing to ramp, so the stop happens at once.
+// Cuts a leader and every member of its group with it.
+//
+static void slotGroupEnd(uint16_t leader, uint16_t how)
+{
+    uint16_t m;
+
+    for (m = 0; m < NUM_CHANNELS; m++) {
+        if (slotInGroup(m, leader) != 0U) {
+            if (how == BTS_SOFT_STOP_FINISH) {
+                slotFinish(m);
+            } else {
+                slotStop(m);
+            }
+        }
+    }
+}
+
+//
+// Requests a soft stop of a leader, and so of its group. If the stage is not
+// actually driving there is nothing to ramp, so the stop happens at once.
 //
 static void slotSoftStop(uint16_t ch, uint16_t how)
 {
     if ((BTS_userInputs[ch].enable_logic == 0U) ||
         (BTS_ctrlLoopVariables[ch].tripFlag != 0U) ||
         (BTS_userInputs[ch].calState != BTS_CAL_STATE_NORMAL)) {
-        if (how == BTS_SOFT_STOP_FINISH) {
-            slotFinish(ch);
-        } else {
-            slotStop(ch);
-        }
+        slotGroupEnd(ch, how);
         return;
     }
     if (BTS_userInputs[ch].stopPending == 0U) {
@@ -968,7 +1087,7 @@ static void serviceSoftStop(void)
             u->stopRamp_pu -= step;
         } else {
             u->stopRamp_pu = (float32_t)0.0;
-            if (fabsf(BTS_measValues[ch].Isense_A) <= BTS_SOFT_STOP_ZERO_A) {
+            if (groupPeakCurrent_A(ch) <= BTS_SOFT_STOP_ZERO_A) {
                 if (++u->stopDwell >= (BTS_SOFT_STOP_SETTLE_MS / BTS_SOFT_STOP_PASS_MS)) {
                     done = 1U;
                 }
@@ -982,25 +1101,7 @@ static void serviceSoftStop(void)
         }
 
         if (done != 0U) {
-            //
-            // Cut, and carry the group with it - only a leader is ever asked
-            // to stop, and its members share its stage.
-            //
-            uint16_t m;
-            for (m = 0; m < NUM_CHANNELS; m++) {
-                if ((m != ch) && (btsSlotLeader[m] == ch) && (btsSlotEnabled[m] != 0U)) {
-                    if (how == BTS_SOFT_STOP_FINISH) {
-                        slotFinish(m);
-                    } else {
-                        slotStop(m);
-                    }
-                }
-            }
-            if (how == BTS_SOFT_STOP_FINISH) {
-                slotFinish(ch);
-            } else {
-                slotStop(ch);
-            }
+            slotGroupEnd(ch, how);
             updateStatusRegisters();
         }
     }
@@ -1511,8 +1612,8 @@ static void calHandleCommand(uint16_t opcode, float32_t argument)
         calStatusBits = (1UL << BTS_CAL_ST_ACTIVE);
         //
         // Deliberately not propagated to followers the way modeCallback()
-        // propagates a normal start - a group mirrors a leader's duty, and
-        // dragging seven cells along would be a bench hazard, not a feature.
+        // propagates a normal start: the reference meter is on one slot, and
+        // the others would drive current past it.
         //
         BTS_userInputs[slot].ioutCal_pu = (float32_t)0.0;
         BTS_userInputs[slot].calState   = BTS_CAL_STATE_IDLE;
@@ -2693,8 +2794,7 @@ void modeCallback(float value, uint16_t channel)
 
     if (channel < NUM_CHANNELS) {
         //
-        // A slot the ENABLE strap masked off does not run, and a slot that
-        // follows a leader has no control loop of its own - in a group the
+        // A slot the ENABLE strap masked off does not run, and in a group the
         // leader speaks for every member. Reject writes to either rather
         // than let a host half-start a group.
         //
@@ -2833,14 +2933,9 @@ void modeCallback(float value, uint16_t channel)
             // its members take the leader's values, as they do on a start.
             //
             for (m = 0; m < NUM_CHANNELS; m++) {
-                if ((m == channel) || (btsSlotLeader[m] != channel) ||
-                    (btsSlotEnabled[m] == 0U)) {
-                    continue;
+                if ((m != channel) && (slotInGroup(m, channel) != 0U)) {
+                    slotFollowLeader(m);
                 }
-                BTS_userInputs[m].vref_charge_V    = BTS_userInputs[channel].vref_charge_V;
-                BTS_userInputs[m].vref_discharge_V = BTS_userInputs[channel].vref_discharge_V;
-                BTS_userInputs[m].iref_A           = BTS_userInputs[channel].iref_A;
-                BTS_userInputs[m].iref_cuttout_A   = BTS_userInputs[channel].iref_cuttout_A;
             }
             updateStatusRegisters();
             return;
@@ -2865,12 +2960,12 @@ void modeCallback(float value, uint16_t channel)
 
         float inputV = busVoltage_V;
         if ((mode & BTS_MODE_CHARGE) && (inputV <= chargeDisableV)) {
-            slotStop(channel);
+            slotGroupStop(channel);
             updateStatusRegisters();
             return;
         }
         if (!(mode & BTS_MODE_CHARGE) && (inputV >= dischargeDisableV)) {
-            slotStop(channel);
+            slotGroupStop(channel);
             updateStatusRegisters();
             return;
         }
@@ -2960,8 +3055,8 @@ void modeCallback(float value, uint16_t channel)
 
         //
         // Carry the leader's transition across its group. Followers take the
-        // same run/direction state and the same references, since they track
-        // the leader's duty and have to agree about which way it is driving.
+        // same run/direction state and the same references: each regulates its
+        // own current to them.
         //
         {
             uint16_t m;
@@ -2992,22 +3087,7 @@ void modeCallback(float value, uint16_t channel)
                 status[m].ready       = status[channel].ready;
                 status[m].softStart   = status[channel].softStart;
 
-                //
-                // The leader's iref_A is ALREADY its per-slot share, so this
-                // copies rather than divides again. Voltage passes through
-                // untouched: parallel slots share a voltage, not a current.
-                //
-                BTS_userInputs[m].vref_charge_V    = BTS_userInputs[channel].vref_charge_V;
-                BTS_userInputs[m].vref_discharge_V = BTS_userInputs[channel].vref_discharge_V;
-                BTS_userInputs[m].iref_A           = BTS_userInputs[channel].iref_A;
-                BTS_userInputs[m].iref_cuttout_A   = BTS_userInputs[channel].iref_cuttout_A;
-                BTS_userInputs[m].direction_logic  = BTS_userInputs[channel].direction_logic;
-                //
-                // The member's compares are held at ITS OWN seed while it is
-                // tripped (BTS_tripEpwm), and only the leader computed one -
-                // parallel slots share Vout and Vin, so the leader's is right.
-                //
-                BTS_userInputs[m].dutyRef_pu       = BTS_userInputs[channel].dutyRef_pu;
+                slotFollowLeader(m);
                 //
                 // A member's stage releases with the leader's, so it drops
                 // its own stale comparator latch first, exactly as the
@@ -3419,14 +3499,19 @@ void A1(void)
     // combination of user input and maximum slew rate allowed
     //
 
-    BTS_updateReference(&BTS_userInput_ch1,&BTS_ctrlLoopVariable_ch1);
-    BTS_updateReference(&BTS_userInput_ch2,&BTS_ctrlLoopVariable_ch2);
-    BTS_updateReference(&BTS_userInput_ch3,&BTS_ctrlLoopVariable_ch3);
-    BTS_updateReference(&BTS_userInput_ch4,&BTS_ctrlLoopVariable_ch4);
-    BTS_updateReference(&BTS_userInput_ch5,&BTS_ctrlLoopVariable_ch5);
-    BTS_updateReference(&BTS_userInput_ch6,&BTS_ctrlLoopVariable_ch6);
-    BTS_updateReference(&BTS_userInput_ch7,&BTS_ctrlLoopVariable_ch7);
+    // LAST SLOT FIRST, so a group's followers are updated before their leader,
+    // which is its lowest slot. Releasing the leader releases the group, and
+    // every follower must have its reference and ramp in place by then.
+    //
+
     BTS_updateReference(&BTS_userInput_ch8,&BTS_ctrlLoopVariable_ch8);
+    BTS_updateReference(&BTS_userInput_ch7,&BTS_ctrlLoopVariable_ch7);
+    BTS_updateReference(&BTS_userInput_ch6,&BTS_ctrlLoopVariable_ch6);
+    BTS_updateReference(&BTS_userInput_ch5,&BTS_ctrlLoopVariable_ch5);
+    BTS_updateReference(&BTS_userInput_ch4,&BTS_ctrlLoopVariable_ch4);
+    BTS_updateReference(&BTS_userInput_ch3,&BTS_ctrlLoopVariable_ch3);
+    BTS_updateReference(&BTS_userInput_ch2,&BTS_ctrlLoopVariable_ch2);
+    BTS_updateReference(&BTS_userInput_ch1,&BTS_ctrlLoopVariable_ch1);
 
     //
     // Planned stops ramp here, on the same pass the references update, and
@@ -3483,6 +3568,7 @@ void B1(void)
     // runs three times faster than any single C task.
     //
     servicePreChargeBalance();
+    groupMirrorPreCharge();
     serviceDivergenceFault();
 
     //
@@ -3696,7 +3782,7 @@ void C1(void)
             //
             if (status[ch].running || status[ch].balancing ||
                 status[ch].softStart) {
-                slotStop(ch);
+                slotGroupStop(ch);
             }
         } else {
             status[ch].reversePolarity = 0;
@@ -3869,16 +3955,22 @@ void C3(void)
 // pull it back, a step big enough to reach the CMPSS comparator and stop the
 // slot outright. Recomputing it at 10 Hz keeps any restart at Vout/Vin.
 //
-// Running leaders only: a follower mirrors its leader's duty and never seeds.
+// A follower takes its leader's, as it does at the start. The leader is the
+// lowest slot of its group, so its seed is already fresh by then.
 //
 static void serviceSeedRefresh(void)
 {
     uint16_t ch;
 
     for (ch = 0; ch < NUM_CHANNELS; ch++) {
-        if ((slotIsRunning(ch) != 0U) && (btsSlotIsLeader[ch] != 0U) &&
-            !calSlotIsCalibrating(ch)) {
+        if ((slotIsRunning(ch) == 0U) || calSlotIsCalibrating(ch)) {
+            continue;
+        }
+        if (btsSlotIsLeader[ch] != 0U) {
             BTS_seedConverterDuty(ch);
+        } else {
+            BTS_userInputs[ch].dutyRef_pu =
+                BTS_userInputs[btsSlotLeader[ch]].dutyRef_pu;
         }
     }
 }
@@ -3912,11 +4004,10 @@ static void serviceSeedRefresh(void)
 // its current - and, unlike the internal-ADC pair, it is live for every MODE
 // strap rather than only those with btsSlotUsesIntAdc set.
 //
-// GROUPED SLOTS: only the LEADER decides, and it ends its whole group.
-// Followers do not run a controller at all - they mirror the leader's duty -
-// so a follower's own reading is not a control input and must not be allowed
-// to end anything on its own. This mirrors how start and stop already
-// propagate from a leader to its members.
+// GROUPED SLOTS: only the LEADER decides, and it ends its whole group. It is the
+// one that senses the cell's voltage and holds V_MAX. The charge current it
+// judges is the cell's, the sum of the members, against the whole I_MIN: one
+// member's share of it can be as small as its sensing offset.
 //
 static void serviceTermination(void)
 {
@@ -3936,7 +4027,11 @@ static void serviceTermination(void)
         }
 
         if (status[ch].charging) {
-            float32_t iMin = BTS_userInputs[ch].iref_cuttout_A;
+            //
+            // iref_cuttout_A is the per-slot share.
+            //
+            float32_t iMin = BTS_userInputs[ch].iref_cuttout_A *
+                             (float32_t)btsGroupMembers[ch];
 
             //
             // A charge held back by the bus is not a charge that has tapered.
@@ -3944,7 +4039,7 @@ static void serviceTermination(void)
             if ((iMin > (float32_t)0.0) &&
                 (BTS_busFold_pu[1] >= (float32_t)1.0) &&
                 (BTS_ctrlLoopVariables[ch].ctrlMode_logic != 0U) &&
-                (fabsf(BTS_measValues[ch].Isense_A) <= iMin)) {
+                (fabsf(groupCurrent_A(ch)) <= iMin)) {
                 terminate = 1U;
             }
         } else {
@@ -4004,8 +4099,61 @@ static void serviceTermination(void)
 //
 // GROUPED MODES: only the leader is supervised. The members' outputs are
 // physically paralleled onto one rail, so balancing the leader balances all
-// of them - and followers have no control loop of their own to run.
+// of them. The followers stay off through the sequence and join when the
+// leader goes to RUNNING, each ramping its own current up from zero.
 //
+static void groupJoinLeader(uint16_t leader)
+{
+    uint16_t m;
+
+    if (btsGroupMembers[leader] < 2U) {
+        return;
+    }
+
+    //
+    // The rail has moved since the leader was last seeded, and the followers
+    // are released from that seed.
+    //
+    BTS_seedConverterDuty(leader);
+
+    for (m = 0; m < NUM_CHANNELS; m++) {
+        if ((m == leader) || (slotInGroup(m, leader) == 0U)) {
+            continue;
+        }
+        status[m].running     = 1;
+        status[m].stopped     = 0;
+        status[m].finished    = 0;
+        status[m].charging    = status[leader].charging;
+        status[m].discharging = status[leader].discharging;
+        slotFollowLeader(m);
+        slotSoftStartArm(m);
+        BTS_userInputs[m].enable_logic = 1;
+    }
+}
+
+//
+// A host must not see the leader balancing while its members read idle.
+//
+static void groupMirrorPreCharge(void)
+{
+    uint16_t m;
+
+    for (m = 0; m < NUM_CHANNELS; m++) {
+        uint16_t leader = btsSlotLeader[m];
+
+        if ((btsSlotIsLeader[m] != 0U) || (btsSlotEnabled[m] == 0U) ||
+            ((status[leader].waiting == 0U) && (status[m].waiting == 0U))) {
+            continue;
+        }
+        status[m].waiting   = status[leader].waiting;
+        status[m].balancing = status[leader].balancing;
+        status[m].ready     = status[leader].ready;
+        status[m].softStart = status[leader].softStart;
+        status[m].stopped   = status[leader].stopped;
+        status[m].finished  = status[leader].finished;
+    }
+}
+
 static void servicePreChargeBalance(void)
 {
     uint16_t ch;
@@ -4020,8 +4168,8 @@ static void servicePreChargeBalance(void)
         uint16_t  loaded;
 
         //
-        // Disabled slots and followers never run the sequence. A follower is
-        // driven by its leader's duty and cannot balance independently.
+        // Disabled slots and followers never run the sequence: a follower's
+        // rail is its leader's.
         //
         if ((btsSlotEnabled[ch] == 0U) || (btsSlotIsLeader[ch] == 0U)) {
             continue;
@@ -4152,6 +4300,7 @@ static void servicePreChargeBalance(void)
                     status[ch].stopped   = 0;
                     balanceDwell[ch] = 0U;
                     softStartRetries[ch] = 0U;
+                    groupJoinLeader(ch);
                     updateStatusRegisters();
                 }
             } else {
@@ -4291,8 +4440,11 @@ static void serviceDivergenceFault(void)
             if (++divergeDwell[ch] >= BTS_BALANCE_DWELL_PASSES) {
                 uint16_t m;
 
+                //
+                // ch may be a follower: the whole of its group stops.
+                //
                 for (m = 0; m < NUM_CHANNELS; m++) {
-                    if ((btsSlotLeader[m] == ch) && (btsSlotEnabled[m] != 0U)) {
+                    if (slotInGroup(m, btsSlotLeader[ch]) != 0U) {
                         slotStop(m);
                         status[m].groupDisconnect = 1;
                     }
@@ -4309,10 +4461,11 @@ static void serviceDivergenceFault(void)
 //
 // Watches the slots in each group for one that has fallen out of step.
 //
-// In a grouped mode only the leader regulates; the followers copy its duty
-// blindly. If a follower's cell is disconnected, or simply drifting, nothing
-// in the control path notices - so compare each follower's own internal-ADC
-// voltage against the leader's, and shut the whole group down if one strays.
+// In a grouped mode only the leader regulates the voltage. A follower whose
+// output comes off the common one keeps driving its share of the current into
+// nothing, and nothing in the control path notices - so compare each follower's
+// own internal-ADC voltage against the leader's, and shut the whole group down
+// if one strays.
 //
 // The tolerance is a fraction of the leader's voltage with an absolute
 // floor, so it stays meaningful at both ends of the range. A disagreement
@@ -4365,8 +4518,8 @@ static void checkGroupIntegrity(void)
         }
 
         //
-        // Confirmed. The group shares one control loop and one load, so a
-        // member that is no longer tracking makes the others unsafe too -
+        // Confirmed. The group shares one load, so a member that is no longer
+        // on it makes the others unsafe too -
         // stop every slot in the group, not just the one that strayed.
         //
         {
@@ -4610,6 +4763,9 @@ __interrupt void adcCellVoltageISR(void)
 // below simply finds several channels flagged rather than one. That is the
 // point of the grouped routing: no software in the stopping path.
 //
+// The flags therefore do not say WHICH member tripped. The comparators' own
+// latches do, cleared when each stage was released - see slotSoftStartArm().
+//
 //
 // Trip forensics. Written once per running-slot trip, read with the
 // debugger: which comparator side fired, the raw ADS current and the control
@@ -4620,7 +4776,7 @@ __interrupt void adcCellVoltageISR(void)
 typedef struct {
     uint32_t  count;
     uint16_t  slot;
-    uint16_t  compsts;          // COMPSTS of the slot's own comparator
+    uint16_t  compsts;          // COMPSTS of that slot's own comparator
     uint16_t  tzflg;
     uint16_t  tzostflg;
     uint16_t  enable;
@@ -4634,22 +4790,12 @@ typedef struct {
 } BTS_tripRecord;
 volatile BTS_tripRecord btsLastTrip;
 
-static const uint32_t btsSlotCmpssBase[NUM_CHANNELS] = {
-    CMPSS1_BASE + (BTS_TRP_CMPSS_CH1 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
-    CMPSS1_BASE + (BTS_TRP_CMPSS_CH2 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
-    CMPSS1_BASE + (BTS_TRP_CMPSS_CH3 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
-    CMPSS1_BASE + (BTS_TRP_CMPSS_CH4 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
-    CMPSS1_BASE + (BTS_TRP_CMPSS_CH5 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
-    CMPSS1_BASE + (BTS_TRP_CMPSS_CH6 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
-    CMPSS1_BASE + (BTS_TRP_CMPSS_CH7 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
-    CMPSS1_BASE + (BTS_TRP_CMPSS_CH8 - 1U) * (CMPSS2_BASE - CMPSS1_BASE),
-};
-
 #pragma CODE_SECTION(epwmTripISR, "isrcodefuncs")
 #pragma INTERRUPT(epwmTripISR, HPI)
 __interrupt void epwmTripISR(void) {
     uint32_t tripBits = cpu1Status.tripStatus;
     uint16_t channel;
+    uint16_t source;
     uint16_t reported = 0U;
 
     for (channel = 0; channel < NUM_CHANNELS; channel++) {
@@ -4714,20 +4860,39 @@ __interrupt void epwmTripISR(void) {
             continue;
         }
 
+        //
+        // The member to report: the first whose comparator latched, or this
+        // slot if none did.
+        //
+        {
+            uint16_t m;
+
+            source = channel;
+            for (m = channel; m < NUM_CHANNELS; m++) {
+                if ((btsSlotLeader[m] == btsSlotLeader[channel]) &&
+                    (btsSlotEnabled[m] != 0U) &&
+                    ((HWREGH(btsSlotCmpssBase[m] + CMPSS_O_COMPSTS) &
+                      (CMPSS_COMPSTS_COMPHLATCH | CMPSS_COMPSTS_COMPLLATCH)) != 0U)) {
+                    source = m;
+                    break;
+                }
+            }
+        }
+
         reported = 1U;
         btsLastTrip.count++;
-        btsLastTrip.slot        = channel;
-        btsLastTrip.compsts     = HWREGH(btsSlotCmpssBase[channel] + CMPSS_O_COMPSTS);
+        btsLastTrip.slot        = source;
+        btsLastTrip.compsts     = HWREGH(btsSlotCmpssBase[source] + CMPSS_O_COMPSTS);
         btsLastTrip.tzflg       = tzStatus;
         btsLastTrip.tzostflg    = EPWM_getOneShotTripZoneFlagStatus(epwmBase);
-        btsLastTrip.enable      = BTS_userInputs[channel].enable_logic;
-        btsLastTrip.running     = status[channel].running;
-        btsLastTrip.direction   = BTS_userInputs[channel].direction_logic;
-        btsLastTrip.isenseA     = BTS_measValues[channel].Isense_A;
-        btsLastTrip.vsenseV     = BTS_measValues[channel].Vsense_V;
-        btsLastTrip.ioutRefPu   = BTS_ctrlLoopVariables[channel].ioutRef_pu;
-        btsLastTrip.dutySetPu   = BTS_ctrlLoopVariables[channel].dutySet_pu;
-        btsLastTrip.startRampPu = BTS_userInputs[channel].startRamp_pu;
+        btsLastTrip.enable      = BTS_userInputs[source].enable_logic;
+        btsLastTrip.running     = status[source].running;
+        btsLastTrip.direction   = BTS_userInputs[source].direction_logic;
+        btsLastTrip.isenseA     = BTS_measValues[source].Isense_A;
+        btsLastTrip.vsenseV     = BTS_measValues[source].Vsense_V;
+        btsLastTrip.ioutRefPu   = BTS_ctrlLoopVariables[source].ioutRef_pu;
+        btsLastTrip.dutySetPu   = BTS_ctrlLoopVariables[source].dutySet_pu;
+        btsLastTrip.startRampPu = BTS_userInputs[source].startRamp_pu;
 
         // TripStatusBitfield packs two bits per channel: cmpss then gpio.
         if (tzStatus & EPWM_TZ_FLAG_DCAEVT1) {
@@ -4735,20 +4900,20 @@ __interrupt void epwmTripISR(void) {
             // The over-current comparator. Reported in the cmpss bit, which
             // is what it is regardless of the route it took to get here.
             //
-            tripBits |= 1UL << (channel * 2U);
+            tripBits |= 1UL << (source * 2U);
         }
         if (tzStatus & EPWM_TZ_FLAG_OST) {
             uint16_t ostStatus = EPWM_getOneShotTripZoneFlagStatus(epwmBase);
 
             if (ostStatus & EPWM_TZ_OST_FLAG_OST1) {
-                tripBits |= 1UL << (channel * 2U);
+                tripBits |= 1UL << (source * 2U);
             }
             if (ostStatus & EPWM_TZ_OST_FLAG_OST2) {   // GPIO group trip
                 tripBits |= 1UL << (channel * 2U + 1U);
             }
         }
 
-        status[channel].overCurrentTrip = 1;
+        status[source].overCurrentTrip = 1;
         slotStop(channel);
         BTS_ctrlLoopVariables[channel].tripFlag = 1;
 
@@ -4782,10 +4947,7 @@ __interrupt void epwmTripISR(void) {
                 if ((m == channel) || (btsSlotLeader[m] != leader)) {
                     continue;
                 }
-                status[m].running = 0;
-                status[m].stopped = 1;
-                status[m].paused  = 0;
-                BTS_userInputs[m].enable_logic = 0;
+                slotStop(m);
                 BTS_ctrlLoopVariables[m].tripFlag = 1;
             }
         }
