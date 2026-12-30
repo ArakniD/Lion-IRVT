@@ -1198,6 +1198,12 @@ typedef struct
     float32_t ek_cv_pu;
     float32_t direction_coeff;
 
+    //
+    // How far the CV loop has tapered the current: 1.0 in CC, down to 0.0. Set
+    // by a group's leader, applied by its followers to their own reference.
+    //
+    float32_t cvTaper_pu;
+
     float32_t dutyH_pu;
     float32_t dutyL_pu;
 
@@ -1360,8 +1366,8 @@ typedef enum {
 // - their old quads/octet meanings - and BTS_HAL_setupGroupPhase(),
 // BTS_HAL_setupTripRouting() and BTS_GROUP_LEADER() would every one of them
 // be configured for a grouping the sweep does not use: interleaved ePWM
-// phases, trips routed to a leader, and followers mirroring a duty that the
-// injection is perturbing.
+// phases, trips routed to a leader, and followers driving current that the
+// sweep does not account for.
 //
 #define BTS_MODE_GROUP_SIZE(m)      (BTS_MODE_IS_SFRA(m) ? (uint16_t)1U : \
                                      ((uint16_t)1U << ((uint16_t)(m) & 0x3U)))

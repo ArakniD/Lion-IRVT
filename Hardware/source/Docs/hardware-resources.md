@@ -554,13 +554,16 @@ Each member contributes **its own** comparator, from the table in §5.0:
 
 The group leader's `TRIPn` is the one used, matching `BTS_GROUP_LEADER()`.
 
-**A partial group is not a group.** If the ENABLE strap masks off any member,
-the *whole* group is left unrouted and unarmed. A disabled slot's sense chain
-is unpowered and floats near 0 V — which reads as −10 A and would trip the
-group the instant it armed — and a group missing a member cannot safely run
-anyway, so arming the survivors would suggest it was usable. Masking slot 8
-therefore disables the pair 7–8, the quad 5–8 and the octet 1–8, while leaving
-the lower groups fully protected.
+**A part-filled group runs on the members that are enabled**, and exactly
+those are ORed. A member the ENABLE strap masks off is left out: its sense
+chain may be unpowered and floating near 0 V, which reads as −10 A and would
+trip the group the instant it armed. Its own gates are held off, both sides, by
+`BTS_runSlot()`. (Until 2026-12-28 a part-filled group had no hardware trip at
+all, and a masked slot's low side was held *on*, across any cell on its
+output.)
+
+The flags cannot say which member tripped, because they are set on all of them.
+`epwmTripISR()` reads the comparators' own latches for that.
 
 > **Ordering contract.** `BTS_HAL_setupTripRouting()` must run **after**
 > `BTS_HAL_setupGPIO()` has latched the straps. It cannot live in
@@ -587,7 +590,18 @@ flowing, and no current flows until a slot runs.
 
 ### 5.5 Group semantics: what the leader owns
 
-Only a group **leader** has a control loop; followers mirror its duty.
+**Every member regulates its own current** to its share of the total. Only the
+**leader** also regulates the voltage: it alone senses the cell, and its CV
+loop's taper is passed to the followers as a ratio, which each applies to its
+own reference in its own calibration (`BTS_ctrlISR()`). The CV error is scaled
+by 1/N, because N converters act on each step the leader takes. The followers
+also take the leader's soft-start and soft-stop ramps, and are off in every
+control pass the leader is off, whatever switched it off.
+
+Until 2026-12-28 the followers copied the leader's duty. That did not share the
+current, and a leader that tripped took the followers' duty to zero with it,
+which put them into reverse.
+
 `modeCallback()` rejects a mode write to a follower or to a strap-disabled
 slot outright, so a host must address the leader.
 
@@ -1542,7 +1556,8 @@ power-cycle. Turn on **one switch per strap**. DIP *n* selects setting *n* − 1
 | 8 | 7 | Loop tuning — closed loop | one slot | — | Bench only. SFRA sweep of the closed current loop |
 
 In a group, **only the leader — the lowest-numbered slot — is commanded**; a
-host addresses it alone and the other members follow its duty cycle.
+host addresses it alone. Every member regulates its own current to an equal
+share; only the leader regulates the voltage.
 `modeCallback()` refuses a mode write to a follower. Grouped slots are wired in
 parallel onto one cell, so:
 
@@ -1656,8 +1671,8 @@ The switches are not wired to the encoder in order. DIP 1–4 reach its inputs
 148 outputs `H H H`, which is exactly what input 0 produces; only GS separates
 the two, and GS goes nowhere. An unstrapped board therefore decodes to setting
 3 on both straps — MODE 3, one group of eight, with ENABLE 3, slots 1–4. That
-is a part-populated group, so its trips stay unrouted (§5.3) and it cannot run
-a sensible test. This was a choice (2026-10-09): every switch selects the
+is four slots sharing one cell and taking their current from slot 1, so never
+start it with a cell in each. This was a choice (2026-10-09): every switch selects the
 number printed beside it, at the cost of a useful unstrapped default.
 
 **One switch at a time.** With two on, the 148 reports only the

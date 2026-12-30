@@ -100,8 +100,8 @@ Ten facts that invalidate the obvious guess. Each is confirmed in source.
    **armed by `serviceTripArming()` on first run rather than at boot**,
    because an unpowered sense chain reads as −10 A and would latch every slot
    before the board did anything. In a grouped mode one X-BAR output carries
-   the OR of the group's comparators, so a trip stops every member in the
-   same switching cycle. Details: `Docs/hardware-resources.md` §5.
+   the OR of the group's enabled members' comparators, so a trip stops every
+   member in the same switching cycle. Details: `Docs/hardware-resources.md` §5.
 
    **Slot *n* is not watched by `CMPSSn`.** Each comparator's input pins are
    fixed by the device and the board routes the sense nets for layout: slots
@@ -245,9 +245,13 @@ temperature window and trip protection.
   `BTS_updateReference` → DCL → HRPWM duty.
 - Slots are **grouped** by the MODE dip strap (independent / pairs / quads /
   octet, and a parallel set of modes that closes the voltage loop on the
-  internal ADC instead of the ADS131M08). Only a **group leader** has a
-  control loop; followers mirror it. `modeCallback()` and `CAL_CMD_ENTER` both
-  reject writes to a follower or a strap-disabled slot.
+  internal ADC instead of the ADS131M08). **Every member runs its own current
+  loop** to its share; only the **group leader** runs the voltage loop, and the
+  followers take its CV taper, its ramps and its off state. `modeCallback()`
+  and `CAL_CMD_ENTER` both reject writes to a follower or a strap-disabled slot.
+  Stop a group with `slotGroupStop()`, never `slotStop()` on one member.
+  Grouped modes have never run on hardware: `ToDo/10.Grouped slots code
+  review.md`.
   - **The leader's registers describe the whole group.** Mode, direction and
     run state carry to every member. Voltage limits pass through undivided —
     members are in parallel and share a voltage. **Current limits are the
