@@ -2437,8 +2437,12 @@ static void publishStatusToCpu2(void)
         cpu1Status.dischargeSeconds[ch] = accDischargeSeconds[ch];
 
         canData[ch].channel = ch;
-        canData[ch].voltage = BTS_measValues[ch].CellVoltageFilt_V;
-        canData[ch].current = BTS_measValues[ch].CellCurrentFilt_I;
+        //
+        // The ADS131M08 pair, like every other host interface: a listener on
+        // the bus must not read a different voltage from the front panel.
+        //
+        canData[ch].voltage = BTS_measValues[ch].Vsense_V;
+        canData[ch].current = BTS_measValues[ch].Isense_A;
         //
         // CAN carries the total for the direction the slot is set to, so a
         // listener sees the figure for the test in progress.
@@ -3285,10 +3289,9 @@ void BTS_monitor_Iout_Vout(BTS_measValue* measValues)
         measValues->Sum_CellI += measValues->CellCurrent_16b[index];
     }
     //
-    // Normalise each converter against its own full scale. The ADS131M08 is
-    // 24-bit two's complement, so +/-full scale is 2^23, not the 2^15 a
-    // 16-bit part would use - dividing by 32768 here would report a reading
-    // 256x too large.
+    // Normalise each converter against its own full scale. The ADS131M08 is a
+    // 24-bit part run in 16-bit word mode, so full scale is 2^15: see
+    // BTS_ADS131_FULLSCALE, which follows the configured word length.
     //
     avgValue = (float32_t)measValues->Sum_I / ((float32_t)BTS_senseAverageFactor * BTS_ADS131_FULLSCALE);
     measValues->Isense_A = measValues->IoutGain_A * avgValue + measValues->IoutOffset_A;

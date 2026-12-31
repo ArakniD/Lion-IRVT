@@ -129,6 +129,10 @@ fields no longer silently moves every channel's block.
 
 ### 3.2 `Isense_A` / `Vsense_V` are computed but never published
 
+> **Resolved.** They are published as `eChX_SenseVoltage` / `eChX_SenseCurrent`,
+> and since 2026-10-29 (firmware v0.3.0) BLE, HTTP and the front panel all
+> report them. The rest of this section is how it was when this was designed.
+
 `BTS_monitor_Iout_Vout()` (`bts_cpu1.c:628-631`) produces the ADS131M08
 engineering values, but nothing reads them — not `publishStatusToCpu2()`, not
 `cpu1Status`, not `canData`, not `registers[]`. The 16-bit converter's readings

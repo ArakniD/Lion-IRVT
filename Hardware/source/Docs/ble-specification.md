@@ -408,7 +408,7 @@ rather than assuming the selected one.
 | 1 | 1 | `uint8` | `state` | `slot_state_t`, see §3.9.1 |
 | 2 | 1 | `uint8` | `fault` | `slot_fault_t`, see §3.9.2 |
 | 3 | 1 | `uint8` | `configured` | 1 = a cell profile has been applied |
-| 4 | 4 | `float32` | `voltage_v` | Cell volts. **12-bit internal ADC**, from register `eChX_CellVoltage` |
+| 4 | 4 | `float32` | `voltage_v` | Cell volts. **16-bit ADS131M08**, from register `eChX_SenseVoltage`. The 12-bit internal ADC before `BLE_PROTO_VERSION` 8 |
 | 8 | 4 | `float32` | `current_a` | Cell amps, same path. Negative = discharge |
 | 12 | 4 | `float32` | `temp_c` | Cell temperature from the ADS1119 converters |
 | 16 | 4 | `float32` | `live_mah` | ESP32-integrated charge for the current phase |

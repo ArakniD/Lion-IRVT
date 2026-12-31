@@ -92,7 +92,7 @@ flowchart LR
     ADS -->|"raw sample:<br/>trip + direction guard"| LOOP
     ADS -->|"32-deep ring"| SENSE
     SENSE --> ACC
-    SENSE -->|"senseVoltage / senseCurrent"| PUB
+    SENSE -->|"senseVoltage / senseCurrent,<br/>canData"| PUB
     VIN -->|"inputVoltage"| PUB
     INT -->|"ADCA INT2 at SOC6,<br/>every sweep"| CLA
     CLA -->|"fast IIR<br/>CellVoltage_V / CellCurrent_I"| PROT
@@ -332,7 +332,7 @@ flowchart LR
     FAST["BTS_refreshCellFromCla()<br/>fast pair → V/A per C1 pass"]
     UPD["BTS_updateFilteredTelemetry()<br/>counts → V/A per C1 pass"]
     SAFE["Reverse polarity,<br/>group supervision,<br/>BTS_cellVoltageAsCtrl16b()"]
-    TEL["cpu1Status, canData,<br/>calibration telemetry"]
+    TEL["cpu1Status,<br/>calibration telemetry"]
 
     SOC --> SWEEP
     SWEEP -.-> I1
@@ -1024,6 +1024,9 @@ measurements and both accumulators — as fixed-point integers:
 | 1–2 | voltage, signed 16-bit **millivolts**, little-endian |
 | 3–4 | current, signed 16-bit **milliamps**, little-endian |
 | 5–7 | mAh and mWh, two unsigned 12-bit fields sharing byte 6 |
+
+Voltage and current are the ADS131M08 values, the same as every other host
+interface. Until 2026-12-31 they were the 12-bit internal ADC.
 
 The two accumulator fields are scaled to reach past 12 bits:
 
